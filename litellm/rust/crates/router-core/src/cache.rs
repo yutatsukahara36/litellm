@@ -12,6 +12,7 @@ use std::{
 };
 
 use litellm_cache::Error;
+use litellm_core_utils::first_seen::FirstSeen;
 use parking_lot::Mutex;
 use serde::Deserialize;
 
@@ -75,6 +76,12 @@ pub struct LimitCounter {
 }
 
 pub trait RouterCache: Send + Sync {
+    /// Whether this is the first warning for `deployment_id` in this cache.
+    fn first_warning(
+        &self,
+        deployment_id: &str,
+    ) -> impl Future<Output = Result<bool, Error>> + Send;
+
     /// The stored cooldown of each of `ids`, in order, `None` for one without.
     fn get_cooldowns(
         &self,
@@ -186,6 +193,7 @@ struct State {
 #[derive(Clone, Default)]
 pub struct InMemoryRouterCache {
     state: Arc<Mutex<State>>,
+    warned: Arc<FirstSeen<String>>,
 }
 
 impl InMemoryRouterCache {
@@ -223,6 +231,10 @@ impl InMemoryRouterCache {
 }
 
 impl RouterCache for InMemoryRouterCache {
+    async fn first_warning(&self, deployment_id: &str) -> Result<bool, Error> {
+        Ok(self.warned.first(deployment_id.to_owned()))
+    }
+
     async fn get_cooldowns(&self, ids: &[String]) -> Result<Vec<Option<CooldownValue>>, Error> {
         let mut state = self.state.lock();
         Ok(ids

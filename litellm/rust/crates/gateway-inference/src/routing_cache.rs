@@ -4,6 +4,7 @@
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
+use litellm_core_utils::first_seen::FirstSeen;
 use litellm_redis_store::router_usage::Increment;
 use litellm_redis_store::{
     Error, Number, Remote, RouterTiers, Send,
@@ -26,6 +27,7 @@ pub struct RoutingCache {
     usage: RouterUsage,
     health: DeploymentHealth,
     outcomes: WorkerOutcomes,
+    warned: FirstSeen<String>,
 }
 
 impl RoutingCache {
@@ -35,6 +37,7 @@ impl RoutingCache {
             usage: RouterUsage::new(remote.clone(), tiers.usage()),
             health: DeploymentHealth::new(remote, tiers.default_in_memory_ttl),
             outcomes: WorkerOutcomes::default(),
+            warned: FirstSeen::default(),
         }
     }
 
@@ -117,6 +120,10 @@ fn limit_counter(counter: &LimitCounter) -> Counter {
 }
 
 impl RouterCache for RoutingCache {
+    async fn first_warning(&self, deployment_id: &str) -> Result<bool, litellm_cache::Error> {
+        Ok(self.warned.first(deployment_id.to_owned()))
+    }
+
     async fn get_cooldowns(
         &self,
         ids: &[String],

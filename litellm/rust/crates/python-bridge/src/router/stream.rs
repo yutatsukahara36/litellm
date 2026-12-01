@@ -10,7 +10,7 @@ use pyo3::{exceptions::PyValueError, prelude::*, types::PyDict};
 
 use super::{
     RouterCall, attempt_outcome, config, config_error_to_pyerr, document,
-    host::{Finish, PythonRouterHost},
+    host::{Finish, PythonRouterCache, PythonRouterHost},
 };
 
 /// A stream recovery a host wrapper asks for.
@@ -68,6 +68,7 @@ pub(super) fn policy<'py>(
 /// A recovery call for a stream from `stream_origin` that failed with `failure`.
 pub(super) fn recover(
     router: &Router,
+    cache: PythonRouterCache,
     recovery: Recovery,
     op: &str,
     request: &Bound<'_, PyAny>,
@@ -81,16 +82,17 @@ pub(super) fn recover(
         return Err(PyValueError::new_err("a stream failure needs `ok: False`"));
     };
     let router = router.clone();
+    let host = PythonRouterHost::with_cache(cache);
     Ok(RouterCall::new(async move {
         let response = match recovery {
             Recovery::Retry => {
                 router
-                    .retry_stream(&PythonRouterHost, op, request, stream_origin, failure)
+                    .retry_stream(&host, op, request, stream_origin, failure)
                     .await
             }
             Recovery::Fallback => {
                 router
-                    .fallback_stream(&PythonRouterHost, op, request, stream_origin, failure)
+                    .fallback_stream(&host, op, request, stream_origin, failure)
                     .await
             }
         };

@@ -169,6 +169,7 @@ fn outcome_callbacks(value: Option<&Bound<'_, PyAny>>) -> PyResult<OutcomeCallba
 #[pyclass(frozen)]
 pub(crate) struct RouterCoreHandle {
     router: Router,
+    cache: PythonRouterCache,
 }
 
 #[pymethods]
@@ -184,7 +185,10 @@ impl RouterCoreHandle {
                 .build()?)
         };
         build()
-            .map(|router| Self { router })
+            .map(|router| Self {
+                router,
+                cache: PythonRouterCache::default(),
+            })
             .map_err(config_error_to_pyerr)
     }
 
@@ -194,9 +198,10 @@ impl RouterCoreHandle {
         let request =
             config::parse_request(document(request)?, None).map_err(config_error_to_pyerr)?;
         let router = self.router.clone();
+        let host = PythonRouterHost::with_cache(self.cache.clone());
         Ok(RouterCall::new(async move {
             router
-                .call(&PythonRouterHost, op, request)
+                .call(&host, op, request)
                 .await
                 .map(Finish::Call)
                 .map_err(|ended| ended.error)
@@ -210,9 +215,10 @@ impl RouterCoreHandle {
         let request = config::parse_request(document(request)?, Some(model))
             .map_err(config_error_to_pyerr)?;
         let router = self.router.clone();
+        let host = PythonRouterHost::with_cache(self.cache.clone());
         Ok(RouterCall::new(async move {
             let deployment = router
-                .select(&PythonRouterHost, &Op::from("acompletion"), &request)
+                .select(&host, &Op::from("acompletion"), &request)
                 .await?;
             Ok(Finish::Selected {
                 deployment_id: deployment.id.clone(),
@@ -227,9 +233,10 @@ impl RouterCoreHandle {
         let request = config::parse_request(document(request)?, Some(model))
             .map_err(config_error_to_pyerr)?;
         let router = self.router.clone();
+        let host = PythonRouterHost::with_cache(self.cache.clone());
         Ok(RouterCall::new(async move {
             let candidates = router
-                .healthy(&PythonRouterHost, &Op::from("acompletion"), &request)
+                .healthy(&host, &Op::from("acompletion"), &request)
                 .await?;
             // A deployment named by its id is listed alone, as a dict (`_core_async_get_healthy_deployments`).
             let single = candidates.kind.is_single() && candidates.healthy.len() == 1;
@@ -279,7 +286,13 @@ impl RouterCoreHandle {
         let router = self.router.clone();
         Ok(RouterCall::new(async move {
             router
-                .build(&PythonRouterHost, path, entries, resolve_secrets, install)
+                .build(
+                    &PythonRouterHost::default(),
+                    path,
+                    entries,
+                    resolve_secrets,
+                    install,
+                )
                 .await
                 .map(Finish::Built)
         }))
@@ -297,7 +310,7 @@ impl RouterCoreHandle {
         let logger = crate::logger::capture(py);
         Ok(RouterCall::new(logger.instrument(async move {
             router
-                .router_model_info(&PythonRouterHost, &query)
+                .router_model_info(&PythonRouterHost::default(), &query)
                 .await
                 .map(Finish::RouterModelInfo)
         })))
@@ -315,7 +328,7 @@ impl RouterCoreHandle {
         let router = self.router.clone();
         Ok(RouterCall::new(async move {
             router
-                .deployment_model_info(&PythonRouterHost, &model_id, &model_name)
+                .deployment_model_info(&PythonRouterHost::default(), &model_id, &model_name)
                 .await
                 .map(Finish::DeploymentModelInfo)
         }))
@@ -331,7 +344,9 @@ impl RouterCoreHandle {
                 .map_err(|error| PyValueError::new_err(format!("bad group-info query: {error}")))?;
         let router = self.router.clone();
         Ok(RouterCall::new(async move {
-            let info = router.model_group_info(&PythonRouterHost, &query).await?;
+            let info = router
+                .model_group_info(&PythonRouterHost::default(), &query)
+                .await?;
             Ok(Finish::Value(info.map_or(
                 Value::Null,
                 |info| serde_json::json!({"assignments": info.assignments}),
@@ -355,7 +370,7 @@ impl RouterCoreHandle {
         let router = self.router.clone();
         Ok(RouterCall::new(async move {
             let (input, output) = router
-                .configured_token_limits(&PythonRouterHost, id, &configured)
+                .configured_token_limits(&PythonRouterHost::default(), id, &configured)
                 .await?;
             Ok(Finish::Value(serde_json::json!([input, output])))
         }))
@@ -369,7 +384,7 @@ impl RouterCoreHandle {
         let router = self.router.clone();
         Ok(RouterCall::new(async move {
             let listing = router
-                .model_listing_info(&PythonRouterHost, &deployments)
+                .model_listing_info(&PythonRouterHost::default(), &deployments)
                 .await?;
             Ok(Finish::Value(serde_json::json!({
                 "cost_map_keys": listing.cost_map_keys,
@@ -447,6 +462,7 @@ impl RouterCoreHandle {
             }
         };
         let router = self.router.clone();
+        let cache = self.cache.clone();
         let id = id.to_owned();
         let report = FailureReport {
             deployment_cooldown,
@@ -461,7 +477,7 @@ impl RouterCoreHandle {
         };
         Ok(RouterCall::new(async move {
             router
-                .report_failure(&PythonRouterCache, &id, &failure, report)
+                .report_failure(&cache, &id, &failure, report)
                 .await
                 .map(|cooldown| Finish::Reported { cooldown })
         }))
@@ -483,6 +499,7 @@ impl RouterCoreHandle {
         callbacks: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<RouterCall> {
         let router = self.router.clone();
+        let cache = self.cache.clone();
         let id = id.to_owned();
         let report = SuccessReport {
             tracks_usage,
@@ -491,7 +508,7 @@ impl RouterCoreHandle {
         };
         Ok(RouterCall::new(async move {
             router
-                .report_success(&PythonRouterCache, &id, total_tokens, requests, report)
+                .report_success(&cache, &id, total_tokens, requests, report)
                 .await
                 .map(|window| Finish::Counted {
                     key: window.map(tokens_key),
@@ -508,11 +525,12 @@ impl RouterCoreHandle {
         callbacks: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<RouterCall> {
         let router = self.router.clone();
+        let cache = self.cache.clone();
         let id = id.to_owned();
         let callbacks = outcome_callbacks(callbacks)?;
         Ok(RouterCall::new(async move {
             router
-                .count_success(&PythonRouterCache, &id, callbacks)
+                .count_success(&cache, &id, callbacks)
                 .await
                 .map(|counted| Finish::SuccessCounted { counted })
         }))
@@ -1018,6 +1036,7 @@ impl RouterCoreHandle {
     ) -> PyResult<RouterCall> {
         stream::recover(
             &self.router,
+            self.cache.clone(),
             stream::Recovery::Retry,
             op,
             request,
@@ -1037,6 +1056,7 @@ impl RouterCoreHandle {
     ) -> PyResult<RouterCall> {
         stream::recover(
             &self.router,
+            self.cache.clone(),
             stream::Recovery::Fallback,
             op,
             request,

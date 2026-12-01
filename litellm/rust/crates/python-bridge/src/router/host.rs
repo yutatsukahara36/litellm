@@ -20,6 +20,7 @@ use std::{
     time::Duration,
 };
 
+use litellm_core_utils::first_seen::FirstSeen;
 use litellm_router_core::{
     Attempt, AttemptError, AttemptFailure, Blocked, BuildPath, Built, CallbackFiltered, Deployment,
     DeploymentBuildCall, Error, HealthState, LimitCounter, Outcomes, PreRoute, PreRouted, Provided,
@@ -625,7 +626,10 @@ fn serialize_amount<S: serde::Serializer>(amount: &f64, serializer: S) -> Result
 }
 
 /// The host's cache: every op is a `cache` step Python answers from the router's stores.
-pub(crate) struct PythonRouterCache;
+#[derive(Clone, Default)]
+pub(crate) struct PythonRouterCache {
+    warned: Arc<FirstSeen<String>>,
+}
 
 async fn cache_step(call: CacheCall) -> CacheOutcome {
     let HostCallResponse::Cache(outcome) = call_host(HostCall::Cache(call)).await else {
@@ -663,6 +667,10 @@ async fn read_values(call: CacheCall) -> Result<Vec<Option<Value>>, litellm_cach
 }
 
 impl RouterCache for PythonRouterCache {
+    async fn first_warning(&self, deployment_id: &str) -> Result<bool, litellm_cache::Error> {
+        Ok(self.warned.first(deployment_id.to_owned()))
+    }
+
     async fn get_cooldowns(
         &self,
         ids: &[String],
@@ -856,7 +864,16 @@ impl Randomness for PythonRandomness {
 }
 
 /// The [`Host`] every `RouterCoreHandle` router runs on.
-pub(crate) struct PythonRouterHost;
+#[derive(Default)]
+pub(crate) struct PythonRouterHost {
+    cache: PythonRouterCache,
+}
+
+impl PythonRouterHost {
+    pub(crate) fn with_cache(cache: PythonRouterCache) -> Self {
+        Self { cache }
+    }
+}
 
 impl RouterHost for PythonRouterHost {
     /// Python keeps the response and the exception of every attempt it ran.
@@ -1127,7 +1144,7 @@ impl RouterHost for PythonRouterHost {
     }
 
     fn cache(&self) -> &PythonRouterCache {
-        &PythonRouterCache
+        &self.cache
     }
 }
 
@@ -1292,6 +1309,36 @@ mod tests {
 
     use super::*;
 
+    #[rstest]
+    #[tokio::test]
+    async fn warning_state_is_shared_within_a_router_and_separate_between_routers() {
+        let first_router = PythonRouterHost::default();
+        let next_attempt = PythonRouterHost::with_cache(first_router.cache.clone());
+        let second_router = PythonRouterHost::default();
+
+        assert!(
+            first_router
+                .cache
+                .first_warning("deployment")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !next_attempt
+                .cache
+                .first_warning("deployment")
+                .await
+                .unwrap()
+        );
+        assert!(
+            second_router
+                .cache
+                .first_warning("deployment")
+                .await
+                .unwrap()
+        );
+    }
+
     fn router(config: Value, dynamic: Value) -> Router {
         let config: RouterConfig = serde_json::from_value(config).unwrap();
         let dynamic: RouterDynamicConfig = serde_json::from_value(dynamic).unwrap();
@@ -1313,7 +1360,11 @@ mod tests {
         };
         Driver::new(async move {
             router
-                .call(&PythonRouterHost, Op::from("acompletion"), request)
+                .call(
+                    &PythonRouterHost::default(),
+                    Op::from("acompletion"),
+                    request,
+                )
                 .await
                 .map(Finish::Call)
                 .map_err(|ended| ended.error)
@@ -1773,13 +1824,17 @@ mod tests {
         };
         let mut store = Store::default();
         let mut driver = Driver::new(async move {
-            pair.select(&PythonRouterHost, &Op::from("acompletion"), &request)
-                .await
-                .map(|deployment| Finish::Selected {
-                    deployment_id: deployment.id.clone(),
-                    model_group: deployment.model_name.clone(),
-                    deployment: deployment_record(&deployment),
-                })
+            pair.select(
+                &PythonRouterHost::default(),
+                &Op::from("acompletion"),
+                &request,
+            )
+            .await
+            .map(|deployment| Finish::Selected {
+                deployment_id: deployment.id.clone(),
+                model_group: deployment.model_name.clone(),
+                deployment: deployment_record(&deployment),
+            })
         });
         let Step::Done(Finish::Selected {
             deployment_id,
