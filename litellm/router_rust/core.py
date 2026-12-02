@@ -174,6 +174,7 @@ from litellm.router_rust.steps.precall import (
     serves_route_capability,
 )
 from litellm.router_rust.steps.prerouting import PreRouter, PreRoutingStrategies, picks_async
+from litellm.router_rust.steps.rate_limits import model_rate_limit_error, name_refused_deployment
 from litellm.router_rust.steps.selection import (
     SELECTOR_ATTRIBUTES,
     StrategySelectors,
@@ -1646,6 +1647,8 @@ class RustCore(
         self._handle_default_ids: tuple[str, ...] = ()  # the provider default ids the handle was built with
         self._allowed_fails_default_sent: bool = False  # what the handle's dynamic document last said
         self._walked_fallbacks: Mapping[str, object] = {}  # the fallback lists that document held
+        # `enforce_model_rate_limits` runs in router-core, which reads it from the static document.
+        self._enforces_model_rate_limits: bool = False
         self._handle: RouterCoreHandle = self._new_handle([])
         self._hosted.build_runner = self._run_build
         self._hosted.missing_attribute = self._no_router_attribute
@@ -1669,6 +1672,7 @@ class RustCore(
             ctx,
             config.arguments,
             self._prefetch_strategy_and_selector,
+            self._set_model_rate_limits,
         )
         self._hosted.checks = self._checks
         strategies.ensure_affinity = self._checks.ensure_deployment_affinity_callback
@@ -1806,6 +1810,7 @@ class RustCore(
         self._handle_default_ids = default_ids
         static: Final = {
             **self._resolved.static_document(model_list),
+            **({"pre_call_checks": ["enforce_model_rate_limits"]} if self._enforces_model_rate_limits else {}),
             **{name: value for name, value in failover_document(self._plain).items() if value is not None},
             **({"provider_default_deployment_ids": list(default_ids)} if default_ids else {}),
         }
@@ -2017,6 +2022,13 @@ class RustCore(
         if bool(live) == bool(self._resolved.routing_plugins):
             return
         self._resolved = dataclasses.replace(self._resolved, routing_plugins=tuple(live))  # pyright: ignore[reportArgumentType]  # the plugins as listed
+        self._rebuild()
+
+    def _set_model_rate_limits(self, enforced: bool) -> None:
+        """``enforce_model_rate_limits`` turned on or off: a new Rust core that runs it, or not."""
+        if enforced == self._enforces_model_rate_limits:
+            return
+        self._enforces_model_rate_limits = enforced
         self._rebuild()
 
     def _rebuild(self) -> None:
@@ -3445,6 +3457,26 @@ class RustCore(
                 case other:  # pyright: ignore[reportUnnecessaryComparison]  # a kind the bridge returns but the stub does not list
                     raise RuntimeError(f"router-core asked for {other!r} while recording an outcome")
 
+    async def admit_turn(self, deployment: Mapping[str, object]) -> None:
+        """A later turn of a Responses websocket open on ``deployment``, through the checks router-core
+        runs. Raises the ``RateLimitError`` it refused the turn with."""
+        deployment_id: Final = (as_str_mapping(deployment.get("model_info")) or {}).get("id")
+        if not isinstance(deployment_id, str):
+            return
+        call: Final = self._handle.admit_turn(deployment_id)
+        outcome: object = None  # rebind-ok: the answer to the last step
+        while True:
+            step = call.next(outcome)
+            match step["kind"]:
+                case "cache":
+                    outcome = await self._answer_cache(step)
+                case "done":
+                    return
+                case "failed":
+                    raise self._failure_error(step, str(deployment.get("model_name")), None)
+                case other:  # pyright: ignore[reportUnnecessaryComparison]  # a kind the bridge returns but the stub does not list
+                    raise RuntimeError(f"router-core asked for {other!r} while admitting a turn")
+
     # -- pre-route steps -------------------------------------------------------------------------
 
     async def _pre_route(
@@ -4027,6 +4059,10 @@ class RustCore(
         refused: Final = selection_refusal(step, model, request or {})
         if refused is not None:
             return refused
+        if kind == "rate_limited":
+            limited: Final = as_str_mapping(self._handle.deployment(str(step.get("error_model"))))
+            name_refused_deployment(request or {}, limited)
+            return model_rate_limit_error(step, limited)
         if kind == "paused":
             # The message names the deployment's litellm model, not the id that was asked for; the
             # default deployment's copy is named by the requested name.
@@ -5820,6 +5856,7 @@ class _Driver:
             in_call: bool = False  # rebind-ok: set around the litellm call, whichever attempt logs its failure
             reading_stream: StreamAttempt | None = None  # rebind-ok: set while the first chunk is read
             admission: Admission | None = None  # rebind-ok: the dynamic queue's turn, held until the outcome is known
+            sent: bool = False  # rebind-ok: set once the request goes to the provider
             refused_call: Final = self._default_call_error(step)
             if refused_call is not None:
                 yield {**self._failed(step, self._default_copy(step), None, refused_call), "recorded": True}
@@ -5854,11 +5891,12 @@ class _Driver:
                             if self._plan.kind == "chat":
                                 _log_refused_pick(self._request, refused)
                             await self._give_turn_back(admission)
-                            yield await self._refused(step, deployment, call, refused)
+                            yield {**await self._refused(step, deployment, call, refused), "unsent": True}
                             return
                     first_to_log: Final = not failure_already_logged(call.kwargs, "async_failure")
                     logs_failure = first_to_log  # rebind-ok: whether a failure here is this attempt's to log
                     in_call = True  # rebind-ok: see above
+                    sent = True  # rebind-ok: see above
                     pending: Final[object] = (
                         self._core._endpoints.create_file_everywhere(  # pyright: ignore[reportPrivateUsage]  # see above
                             _with_target_order(call.kwargs, step.get("target_order")),
@@ -5904,9 +5942,10 @@ class _Driver:
                     except asyncio.CancelledError:
                         _ = await self._queue_terminal(admission, error)
                         raise
-                yield await self._attempt_failure(
+                failure: Final = await self._attempt_failure(
                     step, deployment, call, error, admission, reading_stream, logs_failure=logs_failure, in_call=in_call
                 )
+                yield {**failure, "unsent": not sent}
                 return
             await self._report_served(admission)
             served: Final = self._succeeded(call, response, call.host_op, stream)
@@ -5938,9 +5977,14 @@ class _Driver:
         logs_failure: bool = False  # rebind-ok: see attempt
         in_call: bool = False  # rebind-ok: see attempt
         self._reading_first_chunk = False
+        sent: bool = False  # rebind-ok: set once the request goes to the provider
         refused_call: Final = self._default_call_error(step)
         if refused_call is not None:
-            return {**self._failed(step, self._default_copy(step), None, refused_call), "recorded": True}
+            return {
+                **self._failed(step, self._default_copy(step), None, refused_call),
+                "recorded": True,
+                "unsent": True,
+            }
         try:
             deployment, call, _ = self._call(step)  # rebind-ok: rebound as the Python router rebinds it
             if call.refused is not None:
@@ -5950,10 +5994,11 @@ class _Driver:
                 self._core._endpoints.sync_pre_call_checks(self._plan, deployment, self._request)  # pyright: ignore[reportPrivateUsage]  # see above
             except Exception as refused:  # noqa: BLE001  # handed to the Rust call loop like any attempt failure
                 # The sync path records no outcome for a refused pre-call check: no cooldown.
-                return {**self._failed(step, deployment, call, refused), "recorded": True}
+                return {**self._failed(step, deployment, call, refused), "recorded": True, "unsent": True}
             first_to_log: Final = not failure_already_logged(call.kwargs, "sync_failure")
             logs_failure = first_to_log  # rebind-ok: see attempt
             in_call = True  # rebind-ok: see attempt
+            sent = True  # rebind-ok: see attempt
             answered: Final = self._core._host.invoke(call.host_op)(**call.kwargs)  # pyright: ignore[reportPrivateUsage]  # a sync endpoint
             logs_failure = False  # rebind-ok: see attempt
             in_call = False  # rebind-ok: see attempt
@@ -5973,7 +6018,11 @@ class _Driver:
             raise
         except Exception as error:  # noqa: BLE001  # see attempt
             failed: Final = self._failed(step, deployment, call, error)
-            return {**failed, "recorded": not logs_failure and not self._records_blocked(failed, call, error, in_call)}
+            return {
+                **failed,
+                "recorded": not logs_failure and not self._records_blocked(failed, call, error, in_call),
+                "unsent": not sent,
+            }
         return self._succeeded(call, response, "", stream)
 
     async def select(self, step: Mapping[str, object]) -> object:

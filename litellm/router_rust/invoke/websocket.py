@@ -191,6 +191,7 @@ async def admit_deployment_turn(
                 category=litellm_exceptions.RateLimitErrorCategory.LITELLM_RATE_LIMIT,
             ) from e
     await _admit_turn_through_routing_strategy(core, model_group, deployment, request_kwargs)
+    await core.router.admit_turn(deployment)
     await core.router.async_routing_strategy_pre_call_checks(
         deployment=dict(without_io_token_limits(deployment)), parent_otel_span=None
     )

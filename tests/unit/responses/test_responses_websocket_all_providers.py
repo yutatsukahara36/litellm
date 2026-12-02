@@ -10,7 +10,7 @@ Tests that:
 import asyncio
 import itertools
 import json
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from datetime import datetime, timezone
 from functools import partial
 from typing import TYPE_CHECKING, Final
@@ -2387,6 +2387,19 @@ class _ProviderResponsesSocket:
         return None
 
 
+class _ProviderResponsesSocketBetweenTurns(_ProviderResponsesSocket):
+    """A provider socket that awaits ``between_turns`` after answering its first turn."""
+
+    def __init__(self, between_turns: Callable[[], Awaitable[object]]) -> None:
+        super().__init__()
+        self._between_turns: Final = between_turns
+
+    async def send(self, message: str) -> None:
+        await super().send(message)
+        if len(self.sent) == 1:
+            _ = await self._between_turns()
+
+
 class _TwoOutputTokenTurns(CustomLLM):
     def __init__(self, failing_turns: frozenset[int] = frozenset()) -> None:
         super().__init__()
@@ -3061,6 +3074,55 @@ class TestWebSocketTurnAdmission:
             )
 
         assert [frame.get("metadata") for frame in provider.sent] == [client_metadata, client_metadata]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "limit,tokens_between_turns",
+        [
+            pytest.param({"rpm": 1}, False, id="rpm"),
+            pytest.param({"rpd": 1}, False, id="rpd"),
+            pytest.param({"tpm": 1}, True, id="tpm"),
+            pytest.param({"tpd": 1}, True, id="tpd"),
+        ],
+    )
+    async def test_native_relay_refuses_a_later_turn_past_the_deployments_request_or_token_limit(
+        self, monkeypatch: pytest.MonkeyPatch, limit: dict[str, int], tokens_between_turns: bool
+    ) -> None:
+        from unittest.mock import patch
+
+        from litellm import Router
+
+        monkeypatch.setenv("LITELLM_RUST", "false")
+        client: Final = _ClientSocket(_turn_frames()[1])
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "ws-limited",
+                    "litellm_params": {
+                        "model": "openai/gpt-5-mini",
+                        "api_key": "sk-fake",
+                        "max_parallel_requests": 2,
+                        **limit,
+                    },
+                    "model_info": {"id": "ws-dep"},
+                }
+            ],
+            optional_pre_call_checks=["enforce_model_rate_limits"],
+        )
+        http_call: Final = partial(
+            router.acompletion, model="ws-limited", messages=[{"role": "user", "content": "hi"}], mock_response="hello"
+        )
+        provider: Final = (
+            _ProviderResponsesSocketBetweenTurns(http_call) if tokens_between_turns else _ProviderResponsesSocket()
+        )
+
+        with patch("websockets.connect", provider.connect):
+            await router._aresponses_websocket(
+                model="ws-limited", websocket=client, first_message=_turn_frames()[0], input="one"
+            )
+
+        assert [(status, error["type"]) for status, error in _errors(client)] == [(429, "rate_limit_exceeded")]
+        assert [frame.get("input") for frame in provider.sent] == ["one"]
 
     @pytest.mark.asyncio
     @_LATER_TURN_SHAPES
