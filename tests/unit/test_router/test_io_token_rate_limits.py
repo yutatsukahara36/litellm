@@ -235,6 +235,10 @@ def _current_minute() -> str:
     return get_utc_datetime().strftime("%H-%M")
 
 
+def _minute_windows() -> tuple[str, ...]:
+    return tuple(f"{hour:02d}-{minute:02d}" for hour in range(24) for minute in range(60))
+
+
 def _counter(router: Router, kind: Literal["itpm", "otpm"], minutes: frozenset[str]) -> int:
     deployment: Final = router.model_list[0]
     usage: Final = router._core._usage  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]  # the store the router counts io tokens in
@@ -989,7 +993,7 @@ async def test_rerank_does_not_apply_io_token_rate_limits(
 
 
 def _windows_count(
-    handle: FakeUsageHandle, deployment_id: str, model: str, minutes: tuple[str, str]
+    handle: FakeUsageHandle, deployment_id: str, model: str, minutes: tuple[str, ...]
 ) -> tuple[int, int]:
     matching: Final = tuple(
         (counter, value)
