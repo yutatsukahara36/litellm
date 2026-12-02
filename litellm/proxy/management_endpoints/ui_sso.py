@@ -511,7 +511,9 @@ def _is_safe_cli_sso_metadata_dest_key(dest_key: str) -> bool:
     if not dest_key or not _CLI_SSO_DEST_KEY_RE.fullmatch(dest_key):
         return False
     lowered: Final = dest_key.lower()
-    return not any(fragment in lowered for fragment in _CLI_SSO_SECRET_KEY_FRAGMENTS)
+    return not lowered.startswith("scim_") and not any(
+        fragment in lowered for fragment in _CLI_SSO_SECRET_KEY_FRAGMENTS
+    )
 
 
 def _is_safe_cli_sso_scalar_claim_value(value: object) -> bool:
@@ -663,29 +665,33 @@ async def _persist_cli_sso_user_metadata(
     user_id: str,
     attribution_metadata: dict[str, object],
 ) -> None:
-    if not attribution_metadata:
+    from litellm.proxy.management_helpers.team_roster_sync import user_tx_db
+
+    safe_metadata: Final = {
+        key: value for key, value in attribution_metadata.items() if not key.lower().startswith("scim_")
+    }
+    if not safe_metadata:
         return
 
     try:
-        user_row: Final = await _user_meta_db(UserRepository(prisma_client)).find_unique(where={"user_id": user_id})
-        existing_metadata: dict[str, object] = {}
-        if user_row is not None:
-            row_metadata: Final = user_row.metadata
-            if isinstance(row_metadata, dict):
-                existing_metadata = deepcopy(row_metadata)
-
-        merged_metadata: Final = _merge_cli_sso_attribution_metadata(
-            existing_metadata=existing_metadata,
-            attribution_metadata=attribution_metadata,
-        )
-        await _user_meta_db(UserRepository(prisma_client)).update_many(
-            where={"user_id": user_id},
-            data={"metadata": merged_metadata},
-        )
+        async with prisma_client.tx() as transaction:
+            rows: Final = await transaction.query_raw(
+                'SELECT metadata FROM "LiteLLM_UserTable" WHERE user_id = $1 FOR UPDATE', user_id
+            )
+            if not rows:
+                return
+            row: Final = _CLI_SSO_FLOW_JSON_ADAPTER.validate_python(rows[0])
+            existing_metadata: Final = _CLI_SSO_FLOW_JSON_ADAPTER.validate_python(row["metadata"])
+            merged_metadata: Final = _merge_cli_sso_attribution_metadata(
+                existing_metadata=existing_metadata, attribution_metadata=safe_metadata,
+            )
+            await user_tx_db(transaction).update(
+                where={"user_id": user_id}, data={"metadata": json.dumps(merged_metadata)},
+            )
         verbose_proxy_logger.info(
             "Persisted CLI SSO attribution metadata for user %s: %s",
             user_id,
-            list(_flatten_cli_sso_metadata_for_poll(attribution_metadata).keys()),
+            list(_flatten_cli_sso_metadata_for_poll(safe_metadata).keys()),
         )
     except Exception as e:
         verbose_proxy_logger.error("Failed to persist CLI SSO attribution metadata for user %s: %s", user_id, e)

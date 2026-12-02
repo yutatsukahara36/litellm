@@ -175,4 +175,3 @@ FOR EACH ROW
 WHEN ((OLD.metadata->'scim_active') IS DISTINCT FROM 'false'::jsonb AND
       (NEW.metadata->'scim_active') = 'false'::jsonb)
 EXECUTE FUNCTION litellm_hosted_scim_deactivate();
-

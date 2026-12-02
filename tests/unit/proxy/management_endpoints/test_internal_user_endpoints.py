@@ -71,6 +71,17 @@ def test_unchanged_directory_metadata_can_be_resubmitted() -> None:
     assert enforce_user_scim_metadata_readonly({"scim_active": False}, {"scim_active": False}) is None
 
 
+@pytest.mark.asyncio
+async def test_user_creation_cannot_claim_directory_owned_status() -> None:
+    with pytest.raises(ProxyException) as error:
+        await new_user(
+            data=NewUserRequest(user_id="ordinary-user", metadata={"scim_active": True}, auto_create_key=False),
+            user_api_key_dict=UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN),
+        )
+    assert error.value.code == "403"
+    assert "SCIM metadata is read-only" in error.value.message
+
+
 def test_unrelated_metadata_update_preserves_current_directory_state() -> None:
     assert preserve_scim_metadata(
         {"scim_active": True, "display_color": "blue", "scim_external_id": "stale"},

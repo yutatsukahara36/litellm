@@ -505,6 +505,18 @@ async def test_only_proxy_admin_sets_semantic_cache_policy_on_bulk_user_creation
 
 
 @pytest.mark.asyncio
+async def test_bulk_creation_cannot_claim_directory_owned_status() -> None:
+    prisma: Final = _FakePrisma()
+    response: Final = await _run(prisma, (
+        {"user_id": "directory-status", "metadata": {"scim_active": True}},
+        {"user_id": "profile-only", "metadata": {"department": "engineering"}},
+    ))
+    assert [row.success for row in response.data] == [False, True]
+    assert "SCIM metadata is read-only" in (response.data[0].error or "")
+    assert set(prisma.db.litellm_usertable.rows) == {"profile-only"}
+
+
+@pytest.mark.asyncio
 async def test_only_proxy_admin_creates_a_key_whose_logging_references_a_credential(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -590,6 +590,14 @@ def _changes_user_metadata(data: UpdateUserRequest | UpdateUserRequestNoUserIDor
     )
 
 
+def _enforce_new_user_directory_metadata(data: NewUserRequest) -> None:
+    from litellm.types.proxy.management_endpoints.scim_v2 import SCIMNewUserRequest
+
+    if isinstance(data, SCIMNewUserRequest):
+        return
+    enforce_user_scim_metadata_readonly(attribute_or_none(data, "metadata"), None)
+
+
 @router.post(
     "/user/new",
     tags=["Internal User management"],
@@ -670,6 +678,7 @@ async def new_user(
     if data.auto_create_key and actor is not None:
         validated_customer_key_metadata(data.metadata, None, actor)
     try:
+        _enforce_new_user_directory_metadata(data)
         enforce_user_semantic_cache_admin(user_api_key_dict, attribute_or_none(data, "metadata"), None)
         from litellm.proxy.proxy_server import _license_check, prisma_client
 
@@ -1749,7 +1758,7 @@ async def _write_user_update(
             return {"user_id": user_id, "data": uncapped}
     async with prisma_client.tx() as transaction:
         lock_tx: Final = cast("BudgetLimitsTransaction", transaction)  # cast-ok: Prisma implements raw queries
-        metadata_rows: Final = (
+        metadata_rows: Final[Sequence[Mapping[str, object]]] = (
             await lock_tx.query_raw(
                 'SELECT metadata FROM "LiteLLM_UserTable" WHERE user_id = $1 FOR UPDATE', user_id
             )
@@ -1757,8 +1766,9 @@ async def _write_user_update(
         )
         if rebase_scim and not metadata_rows:
             raise HTTPException(status_code=403, detail={"error": "The user is no longer active."})
+        current_metadata: Final = next(iter(metadata_rows), {}).get("metadata")
         write_data: Final = (
-            {**data, "metadata": preserve_scim_metadata(data.get("metadata"), metadata_rows[0].get("metadata"))}
+            {**data, "metadata": preserve_scim_metadata(data.get("metadata"), current_metadata)}
             if rebase_scim else data
         )
         if changes_rollover:
@@ -1903,7 +1913,7 @@ async def _update_single_user_helper(
         )
 
     # Reject NaN/±inf spend before it can reach the DB / spend counter.
-    validate_finite_spend(non_default_values.get("spend"))
+    validate_finite_spend(TypeAdapter(float | None).validate_python(non_default_values.get("spend")))
 
     # Upsert the grants into their own row and link it, mirroring /key/update and /team/update.
     # This also removes object_permission from the payload, which is not a column on the user table.
@@ -1992,20 +2002,21 @@ async def _update_single_user_helper(
 
         await _invalidate_user_spend_counter_if_changed(non_default_values)
 
+        updated_user_id: Final = TypeAdapter(str).validate_python(non_default_values["user_id"])
         if "budget_limits" in non_default_values:
             await evict_budget_windows_absent_marker(
                 entity_type=Litellm_EntityType.USER,
-                entity_id=TypeAdapter(str).validate_python(non_default_values["user_id"]),
+                entity_id=updated_user_id,
             )
 
         await evict_and_broadcast(
-            cache_keys=(non_default_values["user_id"],),
+            cache_keys=(updated_user_id,),
             user_api_key_cache=user_api_key_cache,
         )
 
         if "object_permission_id" in non_default_values:
             await _invalidate_cached_user_entitlement(
-                user_id=non_default_values.get("user_id"),
+                user_id=updated_user_id,
                 object_permission_ids=tuple(
                     permission_id
                     for permission_id in (

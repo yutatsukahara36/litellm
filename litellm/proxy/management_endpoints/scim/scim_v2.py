@@ -105,6 +105,7 @@ from litellm.proxy.utils import (  # noqa: F401  # legacy module exports
     handle_exception_on_proxy,
     premium_user_check,
 )
+from litellm.repositories.base_repository import record_to_dict
 from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.team_repository import TeamRepository
 from litellm.repositories.user_repository import UserRepository
@@ -254,15 +255,23 @@ class UserProvisionerHelpers:
             new_teams=new_teams,
         )
 
-        updated_user: Final = await _table(UserRepository(prisma_client)).update(
-            where={"user_id": existing_user.user_id},
+        requested_active: Final = (new_user_request.metadata or {}).get("scim_active")
+        updated_user: Final = await _write_scim_user_update(
+            prisma_client,
+            existing_user.user_id,
             data={
                 "user_email": new_user_request.user_email,
                 "user_alias": new_user_request.user_alias,
-                "metadata": safe_dumps(new_user_request.metadata),
+                "metadata": new_user_request.metadata,
                 **({"user_role": new_user_request.user_role} if admin_group is not None else {}),
             },
+            active=requested_active if isinstance(requested_active, bool) else None,
         )
+        from litellm.proxy.proxy_server import user_api_key_cache
+
+        await evict_and_broadcast(cache_keys=(existing_user.user_id,), user_api_key_cache=user_api_key_cache)
+        if isinstance(requested_active, bool):
+            await _set_user_keys_blocked(user_id=existing_user.user_id, blocked=not requested_active)
 
         return await ScimTransformations.transform_litellm_user_to_scim_user(updated_user)
 
@@ -325,6 +334,41 @@ async def _check_user_exists(user_id: str) -> LiteLLM_UserTable:
         raise HTTPException(status_code=404, detail={"error": f"User not found with ID: {user_id}"})
 
     return user
+
+
+async def _write_scim_user_update(
+    prisma_client: PrismaClient,
+    user_id: str,
+    data: Mapping[str, object],
+    active: bool | None,
+) -> LiteLLM_UserTable:
+    async with prisma_client.tx() as transaction:
+        rows: Final = await transaction.query_raw(
+            'SELECT metadata FROM "LiteLLM_UserTable" WHERE user_id = $1 FOR UPDATE', user_id
+        )
+        if not rows:
+            raise HTTPException(status_code=404, detail={"error": "User no longer exists"})
+        stored: Final = _JSON_OBJECT_ADAPTER.validate_python(rows[0])
+        current_metadata: Final = _JSON_OBJECT_ADAPTER.validate_python(stored["metadata"])
+        requested_metadata: Final = _JSON_OBJECT_ADAPTER.validate_python(data.get("metadata") or {})
+        lifecycle: Final = (
+            {"scim_active": active} if active is not None
+            else {key: value for key, value in current_metadata.items() if key == "scim_active"}
+        )
+        metadata: Final = {
+            **{key: value for key, value in requested_metadata.items() if key != "scim_active"},
+            **lifecycle,
+        }
+        row: Final = await user_tx_db(transaction).update(
+            where={"user_id": user_id}, data={**data, "metadata": safe_dumps(metadata)},
+        )
+        if row is None:
+            raise HTTPException(status_code=404, detail={"error": "User no longer exists"})
+        return LiteLLM_UserTable.model_validate(record_to_dict(row))
+
+
+def _explicit_scim_active(user: SCIMUser) -> bool | None:
+    return user.active if "active" in user.model_fields_set else None
 
 
 async def _check_team_exists(team_id: str) -> LiteLLM_TeamTable:
@@ -1309,12 +1353,6 @@ def _scim_active_value(metadata: Mapping[str, object] | None) -> bool | None:
     return bool(value)
 
 
-def _user_scim_active(user: LiteLLM_UserTable) -> bool | None:
-    """Read the SCIM active flag off a user row's metadata, if present."""
-    metadata: Final[dict[str, object] | None] = user.metadata
-    return _scim_active_value(metadata)
-
-
 async def _create_user_if_not_exists(user_id: str, created_via: str = "scim_group") -> NewUserResponse | None:
     """
     Helper function to create a user if they don't exist.
@@ -1913,6 +1951,7 @@ async def create_user(
         metadata: Final = _build_scim_metadata(
             user_data["given_name"],
             user_data["family_name"],
+            active=_explicit_scim_active(user),
             enterprise=user_data["enterprise"],
             entitlements=user_data["entitlements"],
             roles=user_data["roles"],
@@ -1978,22 +2017,14 @@ async def update_user(
         prisma_client: Final = await _get_prisma_client_or_raise_exception()
         existing_user: Final = await _check_user_exists(user_id)
 
-        prev_active: Final = _user_scim_active(existing_user)
-
         user_data: Final = _extract_scim_user_data(user)
 
-        # SCIM PUT may legally omit `active` (full-replace with the field absent).
-        # Pydantic fills the model default, so distinguish "client sent active"
-        # from "client omitted it" via model_fields_set, and preserve the prior
-        # SCIM active state when omitted — otherwise a vanilla PUT to a
-        # deactivated user would silently re-enable them and unblock their keys.
-        client_set_active: Final = "active" in user.model_fields_set
-        scim_active_for_metadata: Final = user_data["active"] if client_set_active else prev_active
+        requested_active: Final = _explicit_scim_active(user)
 
         metadata: Final = _build_scim_metadata(
             user_data["given_name"],
             user_data["family_name"],
-            scim_active_for_metadata,
+            requested_active,
             enterprise=user_data["enterprise"],
             entitlements=user_data["entitlements"],
             roles=user_data["roles"],
@@ -2017,7 +2048,7 @@ async def update_user(
             "user_email": user_data["user_email"],
             "user_alias": user_data["user_alias"],
             "sso_user_id": user_data["sso_user_id"],
-            "metadata": safe_dumps(metadata),
+            "metadata": metadata,
         }
 
         admin_group: Final = await _get_scim_admin_group()
@@ -2026,18 +2057,15 @@ async def update_user(
                 user.groups or [], admin_group, _default_scim_user_role()
             )
 
-        updated_user: Final = await _table(UserRepository(prisma_client)).update(
-            where={"user_id": user_id},
-            data=update_data,
+        updated_user: Final = await _write_scim_user_update(
+            prisma_client, user_id, data=update_data, active=requested_active,
         )
         from litellm.proxy.proxy_server import user_api_key_cache
 
         await evict_and_broadcast(cache_keys=(user_id,), user_api_key_cache=user_api_key_cache)
 
-        if client_set_active:
-            new_active: Final = _scim_active_value(metadata)
-            if new_active is not None and new_active != (True if prev_active is None else prev_active):
-                await _set_user_keys_blocked(user_id=user_id, blocked=not new_active)
+        if requested_active is not None:
+            await _set_user_keys_blocked(user_id=user_id, blocked=not requested_active)
 
         # Convert back to SCIM format
         scim_user: Final = await ScimTransformations.transform_litellm_user_to_scim_user(updated_user)
@@ -2274,17 +2302,14 @@ def _handle_externalid_update(op_type: str, value: object, update_data: dict[str
         update_data["sso_user_id"] = str(value)
 
 
-def _handle_active_update(op_type: str, value: object, metadata: dict[str, object]) -> None:
-    """Handle active status updates."""
+def _active_patch_value(op_type: str, value: object) -> bool:
     if op_type == "remove":
-        metadata.pop("scim_active", None)
-    else:
-        bool_val = value
-        if isinstance(value, str):
-            bool_val = value.lower() == "true"
-        else:
-            bool_val = bool(value)
-        metadata["scim_active"] = bool_val
+        raise HTTPException(status_code=400, detail={"scimType": "mutability", "detail": "active cannot be removed"})
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str) and value.lower() in ("true", "false"):
+        return value.lower() == "true"
+    raise HTTPException(status_code=400, detail={"scimType": "invalidValue", "detail": "active must be a boolean"})
 
 
 def _handle_name_update(path: str, op_type: str, value: object, scim_metadata: dict[str, object]) -> None:
@@ -2587,10 +2612,25 @@ def _apply_enterprise_updates(
 
 def _handle_generic_metadata(path: str, op_type: str, value: object, metadata: dict[str, object]) -> None:
     """Handle generic metadata operations for unknown paths."""
+    if path.startswith("scim_"):
+        raise HTTPException(
+            status_code=400, detail={"scimType": "invalidPath", "detail": "Internal SCIM metadata is not a patch path"}
+        )
     if op_type == "remove":
         metadata.pop(path, None)
     else:
         metadata[path] = value
+
+
+def _patch_changes_active(op: SCIMPatchOperation) -> bool:
+    value: Final[object] = TypeAdapter(object).validate_python(op.value)
+    return (
+        (isinstance(op.path, str) and op.path.lower() == "active")
+        or (
+            not op.path and isinstance(value, dict)
+            and any(key.lower() == "active" for key in _JSON_OBJECT_ADAPTER.validate_python(value))
+        )
+    )
 
 
 def _apply_patch_ops(
@@ -2629,7 +2669,7 @@ def _apply_patch_ops(
                     continue
                 key_lower = key.lower()
                 if key_lower == "active":
-                    _handle_active_update(op_type, val, metadata)
+                    metadata["scim_active"] = _active_patch_value(op_type, val)
                 elif key_lower == "displayname":
                     _handle_displayname_update(op_type, val, update_data)
                 elif key_lower == "externalid":
@@ -2653,7 +2693,7 @@ def _apply_patch_ops(
         elif path == "externalid":
             _handle_externalid_update(op_type, value, update_data)
         elif path == "active":
-            _handle_active_update(op_type, value, metadata)
+            metadata["scim_active"] = _active_patch_value(op_type, value)
         elif path in ("name.givenname", "name.familyname"):
             _handle_name_update(path, op_type, value, scim_metadata)
         elif _multi_valued_attribute_base(path) in SCIM_MULTI_VALUED_ATTRIBUTE_METADATA_KEYS:
@@ -2847,15 +2887,17 @@ async def patch_user(
         prisma_client: Final = await _get_prisma_client_or_raise_exception()
         existing_user: Final = await _check_user_exists(user_id)
 
-        prev_active: Final = _user_scim_active(existing_user)
-
         update_data, final_teams = _apply_patch_ops(
             existing_user=existing_user,
             patch_ops=patch_ops,
         )
 
         patched_metadata: Final = update_data.get("metadata")
-        new_active: Final = _scim_active_value(patched_metadata if isinstance(patched_metadata, Mapping) else None)
+        changes_active: Final = any(_patch_changes_active(op) for op in patch_ops.Operations)
+        requested_active: Final = (
+            _scim_active_value(_JSON_OBJECT_ADAPTER.validate_python(patched_metadata))
+            if changes_active else None
+        )
 
         synced_teams: Final = await _sync_requested_teams(
             prisma_client=prisma_client,
@@ -2872,22 +2914,15 @@ async def patch_user(
                 _default_scim_user_role(),
             )
 
-        # Serialize metadata to JSON string for Prisma to avoid GraphQL parsing issues
-        if "metadata" in update_data and isinstance(update_data["metadata"], dict):
-            from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
-
-            update_data["metadata"] = safe_dumps(update_data["metadata"])
-
-        updated_user: Final = await _table(UserRepository(prisma_client)).update(
-            where={"user_id": user_id},
-            data=update_data,
+        updated_user: Final = await _write_scim_user_update(
+            prisma_client, user_id, data=update_data, active=requested_active,
         )
         from litellm.proxy.proxy_server import user_api_key_cache
 
         await evict_and_broadcast(cache_keys=(user_id,), user_api_key_cache=user_api_key_cache)
 
-        if new_active is not None and new_active != (True if prev_active is None else prev_active):
-            await _set_user_keys_blocked(user_id=user_id, blocked=not new_active)
+        if requested_active is not None:
+            await _set_user_keys_blocked(user_id=user_id, blocked=not requested_active)
 
         scim_user: Final = await ScimTransformations.transform_litellm_user_to_scim_user(updated_user)
 

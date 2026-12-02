@@ -8173,6 +8173,15 @@ class TestCliSsoAttributionMetadata:
         )
         assert metadata == {"department": "Engineering"}
 
+    @pytest.mark.parametrize("destination", ("scim_active", "SCIM_ACTIVE", "scim_metadata.givenName"))
+    def test_sso_claim_mapping_cannot_write_directory_metadata(self, monkeypatch, destination: str) -> None:
+        from litellm.proxy.management_endpoints import ui_sso
+
+        monkeypatch.setattr(ui_sso, "CLI_SSO_CLAIM_MAP", f"active->{destination},department->department")
+        assert ui_sso.build_cli_sso_attribution_metadata(
+            result={"active": True, "department": "engineering"}
+        ) == {"department": "engineering"}
+
     @pytest.mark.asyncio
     async def test_cli_sso_callback_passes_user_defined_values_for_new_users(self):
         """First CLI SSO login must supply SSOUserDefinedValues so upsert can create the user."""
@@ -8324,6 +8333,9 @@ class TestCliSsoAttributionMetadata:
             return_value=MagicMock(metadata={"auth_provider": "generic"})
         )
         mock_prisma.db.litellm_usertable.update_many = AsyncMock()
+        transaction: Final = mock_prisma.tx.return_value.__aenter__.return_value
+        transaction.query_raw = AsyncMock(return_value=[{"metadata": {"auth_provider": "generic", "scim_active": False}}])
+        transaction.litellm_usertable.update = AsyncMock()
         mock_prisma.db.litellm_teamtable.find_many = AsyncMock(
             return_value=[
                 MagicMock(
@@ -8367,12 +8379,9 @@ class TestCliSsoAttributionMetadata:
         assert flow_data["session_data"]["attribution_metadata"] == {
             "acme_employment_type": "contractor"
         }
-        mock_prisma.db.litellm_usertable.update_many.assert_awaited_once()
-        update_data = mock_prisma.db.litellm_usertable.update_many.call_args.kwargs[
-            "data"
-        ]
-        assert update_data["metadata"]["acme_employment_type"] == "contractor"
-        assert update_data["metadata"]["auth_provider"] == "generic"
+        transaction.litellm_usertable.update.assert_awaited_once()
+        written: Final = json.loads(transaction.litellm_usertable.update.call_args.kwargs["data"]["metadata"])
+        assert written == {"acme_employment_type": "contractor", "auth_provider": "generic", "scim_active": False}
 
     @pytest.mark.asyncio
     async def test_cli_poll_key_returns_attribution_metadata(self, monkeypatch):

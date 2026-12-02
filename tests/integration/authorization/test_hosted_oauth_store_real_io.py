@@ -29,6 +29,12 @@ from litellm.proxy.auth.hosted_oauth_store import (
 from litellm.proxy.management_endpoints.internal_user_endpoints import (
     _write_user_update,  # pyright: ignore[reportPrivateUsage]  # Exercise the real transactional writer against PostgreSQL.
 )
+from litellm.proxy.management_endpoints.scim.scim_v2 import (
+    _write_scim_user_update,  # pyright: ignore[reportPrivateUsage]  # Exercise the shared SCIM lifecycle writer.
+)
+from litellm.proxy.management_endpoints.ui_sso import (
+    _persist_cli_sso_user_metadata,  # pyright: ignore[reportPrivateUsage]  # Exercise the real SSO metadata transaction.
+)
 from litellm.proxy.utils import PrismaClient
 from tests.integration._support.prisma_clients import connected_proxy_prisma
 
@@ -363,6 +369,47 @@ async def test_pending_self_update_cannot_recreate_a_deleted_account(case: Case)
         """SELECT user_id FROM "LiteLLM_UserTable" WHERE user_id = $1""", case.user_id,
     )
     assert rows == []
+
+
+@pytest.mark.asyncio
+async def test_stale_scim_profile_cannot_reactivate_a_user(case: Case) -> None:
+    issued: Final = await case.grant()
+    await case.database.writer_db.execute_raw(
+        """UPDATE "LiteLLM_UserTable" SET metadata = '{"scim_active": false}'::jsonb WHERE user_id = $1""",
+        case.user_id,
+    )
+    await _write_scim_user_update(
+        case.database, case.user_id,
+        data={"metadata": {"scim_active": True, "scim_metadata": {"givenName": "Updated"}}}, active=None,
+    )
+    assert await case.first.subject_for_login(case.user_id) == HostedOAuthError("access_denied")
+    inactive: Final = await case.read(issued)
+    assert not inactive.grant.subject_enabled
+    assert inactive.grant.revoked
+    await _write_scim_user_update(case.database, case.user_id, data={"metadata": {}}, active=True)
+    assert await case.second.rotate(
+        case.credentials, refresh_token=issued.tokens.refresh.value.get_secret_value(), resource=RESOURCE,
+    ) == HostedOAuthError("invalid_grant")
+    new_grant: Final = await case.grant()
+    assert (await case.read(new_grant)).grant.subject_enabled
+
+
+@pytest.mark.asyncio
+async def test_cli_sso_metadata_preserves_deactivation_and_cannot_supply_directory_state(case: Case) -> None:
+    issued: Final = await case.grant()
+    await case.database.writer_db.execute_raw(
+        """UPDATE "LiteLLM_UserTable"
+           SET metadata = '{"scim_active": false, "profile": {"existing": "kept"}}'::jsonb WHERE user_id = $1""",
+        case.user_id,
+    )
+    await _persist_cli_sso_user_metadata(
+        case.database, case.user_id, {"scim_active": True, "profile": {"department": "engineering"}},
+    )
+    rows: Final = await case.database.writer_db.query_raw(
+        """SELECT metadata FROM "LiteLLM_UserTable" WHERE user_id = $1""", case.user_id,
+    )
+    assert rows == [{"metadata": {"scim_active": False, "profile": {"existing": "kept", "department": "engineering"}}}]
+    assert not (await case.read(issued)).grant.subject_enabled
 
 
 @pytest.mark.parametrize("metadata", (
