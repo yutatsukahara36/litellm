@@ -1,11 +1,14 @@
 import asyncio
 import base64
 import hashlib
+import os
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Final
 from unittest.mock import patch
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from uuid import uuid4
 
 import pytest
@@ -542,3 +545,131 @@ async def test_scim_revocation_cannot_be_redirected_by_the_writers_search_path(c
         assert (await case.read(issued)).grant.revoked
     finally:
         await case.database.writer_db.execute_raw(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+
+
+@pytest.mark.asyncio
+async def test_access_and_refresh_ignore_a_temporary_grant_table_after_revocation(case: Case) -> None:
+    issued: Final = await case.grant()
+    record: Final = await case.read(issued)
+    parts: Final = urlsplit(os.environ["DATABASE_URL"])
+    query: Final = urlencode({**dict(parse_qsl(parts.query)), "connection_limit": 1})
+    async with connected_proxy_prisma(urlunsplit(parts._replace(query=query))) as database:
+        store: Final = HostedOAuthStore(database, ISSUER, case.clock)
+        await database.writer_db.execute_raw(
+            'CREATE TEMP TABLE "LiteLLM_HostedOAuthGrant" AS TABLE public."LiteLLM_HostedOAuthGrant"'
+        )
+        assert await store.ready()
+        assert await case.first.revoke(case.credentials, issued.tokens.access.value.get_secret_value()) is None
+        for result in (
+            await store.read_access(token_hash=issued.tokens.access.digest),
+            await store.read_access_by_id(record.id),
+        ):
+            assert isinstance(result, HostedTokenRecord), result
+            assert result.grant.revoked
+        assert await store.rotate(
+            case.credentials, refresh_token=issued.tokens.refresh.value.get_secret_value(), resource=RESOURCE,
+        ) == HostedOAuthError("invalid_grant")
+
+
+@pytest.mark.asyncio
+async def test_consent_ignores_a_temporary_code_table_and_can_be_redeemed_by_another_worker(case: Case) -> None:
+    parts: Final = urlsplit(os.environ["DATABASE_URL"])
+    query: Final = urlencode({**dict(parse_qsl(parts.query)), "connection_limit": 1})
+    async with connected_proxy_prisma(urlunsplit(parts._replace(query=query))) as database:
+        store: Final = HostedOAuthStore(database, ISSUER, case.clock)
+        await database.writer_db.execute_raw(
+            'CREATE TEMP TABLE "LiteLLM_HostedOAuthCode" (LIKE public."LiteLLM_HostedOAuthCode" INCLUDING ALL)'
+        )
+        code: Final = await replace(case, first=store).code()
+        issued: Final = await case.second.redeem(
+            case.credentials, code=code, redirect_uri=CALLBACK, resource=RESOURCE, verifier=VERIFIER,
+        )
+        assert isinstance(issued, HostedIssuedPair), issued
+        assert (await case.read(issued)).grant.user_id == case.user_id
+
+
+@pytest.mark.asyncio
+async def test_forward_migration_replaces_the_old_guard_before_readiness_succeeds(case: Case) -> None:
+    migrations: Final = (
+        Path(__file__).resolve().parents[3] / "litellm/proxy-extras/litellm_proxy_extras/migrations"
+    )
+    original: Final = (migrations / "20261201000000_hosted_oauth/migration.sql").read_text()
+    old_function: Final = (
+        "CREATE OR REPLACE FUNCTION litellm_hosted_scim_deactivate"
+        + original.split("CREATE FUNCTION litellm_hosted_scim_deactivate", 1)[1].split(
+            "CREATE TRIGGER litellm_hosted_scim_deactivate", 1
+        )[0]
+    )
+    forward: Final = (migrations / "20261202000000_hosted_oauth_schema_binding/migration.sql").read_text()
+    async with case.database.writer_db.tx() as transaction:
+        await transaction.execute_raw("SAVEPOINT original_guard")
+        try:
+            await transaction.execute_raw(old_function)
+            assert not await _schema_ready(transaction)
+            await transaction.execute_raw(forward)
+            assert await _schema_ready(transaction)
+        finally:
+            await transaction.execute_raw("ROLLBACK TO SAVEPOINT original_guard")
+
+
+@pytest.mark.asyncio
+async def test_grant_revocation_survives_token_rotation_and_is_idempotent(case: Case) -> None:
+    issued: Final = await case.grant()
+    rotated: Final = await case.second.rotate(
+        case.credentials, refresh_token=issued.tokens.refresh.value.get_secret_value(), resource=RESOURCE,
+    )
+    assert isinstance(rotated, HostedIssuedPair), rotated
+    assert await case.first.revoke_grant(case.credentials, issued.grant_id) is None
+    revoked: Final = await case.read(rotated)
+    assert revoked.grant.revoked
+    assert revoked.grant.version == issued.grant_version + 1
+    assert (await case.read(issued)).grant.revoked
+    assert await case.second.revoke_grant(case.credentials, issued.grant_id) is None
+    assert await case.read(rotated) == revoked
+    assert await case.second.rotate(
+        case.credentials, refresh_token=rotated.tokens.refresh.value.get_secret_value(), resource=RESOURCE,
+    ) == HostedOAuthError("invalid_grant")
+    other: Final = await case.grant()
+    assert await case.first.revoke_grant(case.credentials, str(uuid4())) is None
+    assert not (await case.read(other)).grant.revoked
+
+
+@pytest.mark.asyncio
+async def test_grant_revocation_requires_the_owning_clients_valid_secret(case: Case) -> None:
+    issued: Final = await case.grant()
+    registration: Final = await case.first.register("Another hosted client", CALLBACK, "test-admin")
+    assert isinstance(registration, HostedRegistration), registration
+    credentials: Final = HostedClientCredentials(registration.client.id, registration.secret)
+    try:
+        assert await case.second.revoke_grant(credentials, issued.grant_id) is None
+        assert not (await case.read(issued)).grant.revoked
+        assert await case.second.revoke_grant(
+            HostedClientCredentials(case.credentials.client_id, registration.secret), issued.grant_id,
+        ) == HostedOAuthError("invalid_client")
+        assert not (await case.read(issued)).grant.revoked
+        assert isinstance(await case.first.rotate(
+            case.credentials, refresh_token=issued.tokens.refresh.value.get_secret_value(), resource=RESOURCE,
+        ), HostedIssuedPair)
+    finally:
+        await case.database.writer_db.execute_raw(
+            """DELETE FROM "LiteLLM_HostedOAuthClient" WHERE id = $1""", credentials.client_id,
+        )
+
+
+@pytest.mark.asyncio
+async def test_grant_revocation_and_concurrent_refresh_cannot_leave_active_authority(case: Case) -> None:
+    issued: Final = await case.grant()
+    refreshed, revoked = await asyncio.gather(
+        case.first.rotate(
+            case.credentials, refresh_token=issued.tokens.refresh.value.get_secret_value(), resource=RESOURCE,
+        ),
+        case.second.revoke_grant(case.credentials, issued.grant_id),
+    )
+    assert revoked is None
+    assert isinstance(refreshed, HostedIssuedPair) or refreshed == HostedOAuthError("invalid_grant")
+    assert (await case.read(issued)).grant.revoked
+    if isinstance(refreshed, HostedIssuedPair):
+        assert (await case.read(refreshed)).grant.revoked
+        assert await case.first.rotate(
+            case.credentials, refresh_token=refreshed.tokens.refresh.value.get_secret_value(), resource=RESOURCE,
+        ) == HostedOAuthError("invalid_grant")

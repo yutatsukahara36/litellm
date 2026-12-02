@@ -31,12 +31,29 @@ if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
 
 _T = TypeVar("_T")
+_SCHEMA_NAME: Final = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,62}\Z")
+_SQL_TABLE: Final = re.compile(r'"LiteLLM_(?:HostedOAuth(?:Client|Subject|Code|Grant|Token)|UserTable|TeamTable)"')
 
 
 class _SQL(Protocol):
     async def query_raw(self, query: str, *args: object) -> Sequence[Mapping[str, object]]: ...
 
     async def execute_raw(self, query: str, *args: object) -> int: ...
+
+
+@dataclass(frozen=True, slots=True)
+class _SchemaSQL:
+    db: _SQL
+    schema: str
+
+    def _query(self, query: str) -> str:
+        return _SQL_TABLE.sub(lambda match: f'"{self.schema}".{match.group(0)}', query)
+
+    async def query_raw(self, query: str, *args: object) -> Sequence[Mapping[str, object]]:
+        return await self.db.query_raw(self._query(query), *args)
+
+    async def execute_raw(self, query: str, *args: object) -> int:
+        return await self.db.execute_raw(self._query(query), *args)
 
 
 class HostedClientRecord(BaseModel):
@@ -208,7 +225,7 @@ WHERE n.nspname = current_schema()
   AND t.tgname IN ('litellm_hosted_subject_immutable', 'litellm_hosted_scim_deactivate')
 """
 
-# Fingerprints bind the guard to the functions in migration 20261201000000_hosted_oauth.
+# Fingerprints bind the guard to the installed hosted OAuth migration functions.
 _SCHEMA_PROOFS: Final = frozenset({
     (
         "litellm_hosted_subject_immutable",
@@ -258,7 +275,11 @@ def _schema_proof_valid(rows: tuple[_SchemaProof, ...], schema: str) -> bool:
 
 
 async def _schema_ready(db: _SQL, schema: str = "public") -> bool:
-    rows: Final = tuple(_SchemaProof.model_validate(row) for row in await db.query_raw(_SCHEMA_PROOF_SQL))
+    if _SCHEMA_NAME.fullmatch(schema) is None:
+        return False
+    rows: Final = tuple(
+        _SchemaProof.model_validate(row) for row in await _SchemaSQL(db, schema).query_raw(_SCHEMA_PROOF_SQL)
+    )
     return _schema_proof_valid(rows, schema)
 
 
@@ -305,7 +326,7 @@ class HostedOAuthStore:
             async with self.client.writer_db.tx(max_wait=timedelta(seconds=3), timeout=timedelta(seconds=10)) as db:
                 if not await _schema_ready(db, self.schema):
                     return HostedOAuthError("temporarily_unavailable")
-                return await action(db)
+                return await action(_SchemaSQL(db, self.schema))
         except Exception:  # noqa: BLE001  # Database failures must not leak credentials or trigger a fallback auth lane.
             return HostedOAuthError("temporarily_unavailable")
 
@@ -564,6 +585,21 @@ class HostedOAuthStore:
 
         return await self._transaction(revoke_owned)
 
+    async def revoke_grant(self, credentials: HostedClientCredentials, grant_id: str) -> HostedOAuthError | None:
+        async def revoke_owned(db: _SQL) -> HostedOAuthError | None:
+            client: Final = await self._authenticate(db, credentials)
+            if isinstance(client, HostedOAuthError):
+                return client
+            await db.execute_raw(
+                """UPDATE "LiteLLM_HostedOAuthGrant"
+                   SET "revokedAt" = $3::timestamptz, "revocationReason" = 'client_revoked', version = version + 1
+                   WHERE id = $1 AND "clientId" = $2 AND "revokedAt" IS NULL""",
+                grant_id, client.id, self.clock(),
+            )
+            return None
+
+        return await self._transaction(revoke_owned)
+
     async def read_access(self, *, token_hash: str) -> HostedTokenRecord | HostedOAuthError:
         return await self._read_access(token_hash, "tokenHash")
 
@@ -573,8 +609,10 @@ class HostedOAuthStore:
     async def _read_access(
         self, value: str, column: Literal["tokenHash", "id"]
     ) -> HostedTokenRecord | HostedOAuthError:
+        if _SCHEMA_NAME.fullmatch(self.schema) is None:
+            return HostedOAuthError("temporarily_unavailable")
         try:
-            rows: Final = await self.client.writer_db.query_raw(
+            rows: Final = await _SchemaSQL(self.client.writer_db, self.schema).query_raw(
                 f"""WITH schema_proof AS ({_SCHEMA_PROOF_SQL}),
                          access_record AS (
                              {_TOKEN_SELECT_SQL} WHERE tok."{column}" = $1 AND tok.kind = 'ACCESS'
