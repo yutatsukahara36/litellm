@@ -289,6 +289,9 @@ pub enum ModelInfoLookup {
 /// One attempt against one deployment.
 #[derive(Clone, Debug)]
 pub struct Attempt {
+    /// What the attempt reserved from its deployment's `itpm`/`otpm` windows, which a host whose
+    /// attempt is cancelled hands back itself: the core never sees the attempt end.
+    pub io_reservation: Option<crate::pre_call_checks::IoReservation>,
     pub op: Op,
     pub request: Arc<RouterRequest>,
     pub deployment: Arc<Deployment>,
@@ -327,6 +330,10 @@ pub struct Attempt {
 pub struct TokensUsed {
     /// Prompt plus completion tokens.
     pub total: u64,
+    /// The answer's input/output split, which settles the attempt's io token reservation. `None`
+    /// when the answer reports none.
+    #[serde(default)]
+    pub io: Option<IoUsage>,
 }
 
 /// What a successful attempt returns: the host's own response, which the core hands back
@@ -359,6 +366,32 @@ impl<R> Served<R> {
             tracks_usage: None,
         }
     }
+}
+
+/// What an attempt's `itpm`/`otpm` reservation is sized by.
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
+pub struct IoTokenFacts {
+    /// The request's estimated input tokens, 0 when the host could not count them.
+    pub input_tokens: u64,
+    /// The output cap the request itself sets (`max_tokens`, `max_completion_tokens`,
+    /// `max_output_tokens`).
+    pub requested_output: Option<u64>,
+    /// A Responses request (an `input` and no `messages`): the deployment's own cap is read from
+    /// `max_output_tokens` instead of the chat keys.
+    pub responses: bool,
+    /// The served model's `max_output_tokens` in the model catalog.
+    pub catalog_max_output: Option<u64>,
+    /// The share of the output window an uncapped request reserves at most
+    /// (`NO_MAX_TOKENS_TPM_RESERVATION_FRACTION`).
+    pub output_share: f64,
+}
+
+/// The tokens an attempt used, as its io token windows count them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
+pub struct IoUsage {
+    /// Input tokens, less the ones read from a prompt cache.
+    pub input: u32,
+    pub output: u32,
 }
 
 /// A failed attempt, carrying the host's own error, which the core hands back unread when the call
@@ -764,6 +797,16 @@ pub trait RouterHost: Send + Sync {
         run: bool,
     ) -> impl Future<Output = Result<Option<Vec<String>>, Error>> + Send {
         let _ = (ctx, run);
+        async { Ok(None) }
+    }
+
+    /// The facts `itpm`/`otpm` reserve by for `attempt`. `None` from a host that reserves nothing
+    /// for it, which then runs with no reservation.
+    fn io_token_facts(
+        &self,
+        attempt: &Attempt,
+    ) -> impl Future<Output = Result<Option<IoTokenFacts>, Error>> + Send {
+        let _ = attempt;
         async { Ok(None) }
     }
 

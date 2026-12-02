@@ -291,7 +291,13 @@ impl RouterHost for ScriptedHost {
             None => Ok(Served {
                 deferred: self.deferred,
                 tracks_usage: self.tracks_usage,
-                ..Served::new(attempt.deployment.id.clone(), TokensUsed { total: 10 })
+                ..Served::new(
+                    attempt.deployment.id.clone(),
+                    TokensUsed {
+                        total: 10,
+                        io: None,
+                    },
+                )
             }),
         }
     }
@@ -1467,7 +1473,7 @@ async fn a_reported_success_keeps_the_filled_wildcard_model() {
         ..SuccessReport::default()
     };
     router
-        .report_success("w1", TokensUsed { total: 7 }, Some(0), report)
+        .report_success("w1", TokensUsed { total: 7, io: None }, Some(0), report)
         .await
         .unwrap();
     let minute = current_minute(std::time::SystemTime::now());
@@ -1537,7 +1543,10 @@ async fn a_failed_attempt_on_a_billed_answer_counts_its_tokens_with_its_request(
     let mut failure = AttemptError::new(FailureKind::ContentPolicyViolation, Some(400));
     failure.uncounted_request = uncounted_request;
     failure.billed_response = Some(Box::new(BilledResponse {
-        used: TokensUsed { total: 1110 },
+        used: TokensUsed {
+            total: 1110,
+            io: None,
+        },
         tracks_usage: None,
     }));
     let host = Arc::new(ScriptedHost::failing("primary", vec![failure]));
@@ -5757,7 +5766,10 @@ async fn a_billed_failure_counts_its_tokens_against_the_token_windows(
 ) {
     let mut billed = AttemptError::new(FailureKind::ContentPolicyViolation, Some(400));
     billed.billed_response = Some(Box::new(BilledResponse {
-        used: TokensUsed { total: 1110 },
+        used: TokensUsed {
+            total: 1110,
+            io: None,
+        },
         tracks_usage,
     }));
     let host = Arc::new(ScriptedHost::failing("primary", vec![billed]));
@@ -5798,7 +5810,13 @@ async fn a_sync_streams_tokens_count_once_its_success_is_counted() {
         .await
         .unwrap();
     router
-        .count_success("p1", Some(TokensUsed { total: 10 }))
+        .count_success(
+            "p1",
+            Some(TokensUsed {
+                total: 10,
+                io: None,
+            }),
+        )
         .await
         .unwrap();
     let after = router.call(Op::from("completion"), request()).await;
@@ -5826,7 +5844,10 @@ async fn a_streams_end_counts_all_its_tokens_against_the_token_windows() {
     router
         .report_success(
             "p1",
-            TokensUsed { total: 10 },
+            TokensUsed {
+                total: 10,
+                io: None,
+            },
             Some(4),
             SuccessReport::default(),
         )
@@ -6111,7 +6132,10 @@ async fn a_streams_tokens_count_once_the_host_reports_its_end() {
     router
         .report_success(
             "p1",
-            TokensUsed { total: 10 },
+            TokensUsed {
+                total: 10,
+                io: None,
+            },
             Some(0),
             SuccessReport::default(),
         )

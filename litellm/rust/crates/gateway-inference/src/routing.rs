@@ -150,7 +150,10 @@ pub async fn attempt<H: Host, A: RouteAttempt>(
     let mut output = output.map_err(|error| attempt_failure(attempt, error))?;
     let Some(chunks) = A::stream_chunks(&mut output) else {
         let total = A::counts(&output).map_or(0, Counts::total);
-        return Ok(Served::new((output, recorded), TokensUsed { total }));
+        return Ok(Served::new(
+            (output, recorded),
+            TokensUsed { total, io: None },
+        ));
     };
     chunks.push_stage(BlockWatcher::new(|block| {
         if let Some(event) = &block.event {
@@ -625,6 +628,7 @@ mod tests {
         }))
         .unwrap();
         Attempt {
+            io_reservation: None,
             op: Op::ANTHROPIC_MESSAGES,
             request: Arc::default(),
             deployment: Arc::new(Deployment::from_spec(spec).unwrap()),

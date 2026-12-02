@@ -262,7 +262,7 @@ pub(crate) fn reporting_outcome<H: routing::Host>(
                     .report_success(
                         &*routing,
                         &deployment.id,
-                        TokensUsed { total },
+                        TokensUsed { total, io: None },
                         Some(0),
                         SuccessReport::default(),
                     )

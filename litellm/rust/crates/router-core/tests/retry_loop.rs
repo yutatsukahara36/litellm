@@ -54,7 +54,10 @@ impl RouterHost for SleepingHost {
             Some(facts) => Err(AttemptFailure::Failed { facts, raised: () }),
             None => Ok(Served::new(
                 attempt.deployment.id.clone(),
-                TokensUsed { total: 10 },
+                TokensUsed {
+                    total: 10,
+                    io: None,
+                },
             )),
         }
     }

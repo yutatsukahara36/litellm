@@ -570,6 +570,7 @@ impl Router {
                     id,
                     TokensUsed {
                         total: total_tokens,
+                        io: None,
                     },
                     None,
                     SuccessReport::default(),
@@ -676,7 +677,7 @@ impl Router {
         self.core
             .config
             .pre_call_checks
-            .admit(cache, &deployment, self.core.clock.now())
+            .admit(cache, &deployment, None, self.core.clock.now())
             .await
             .map(|_| ())
     }
