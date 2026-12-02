@@ -3443,18 +3443,20 @@ class RouterCoreHandle:
         batch_api: bool = False,
     ) -> RouterCall[_FailureReportSteps]: ...
     # A success a logging callback saw, driven like `report_failure`; `done` carries `key`.
+    # `used` is `{"total": int}`; `counted` is the part of it the attempt already counted with its request.
     def report_success(
         self,
         id: str,
-        total_tokens: float,
-        requests: float,
+        used: Mapping[str, int],
+        counted: int | None = None,
         usage_model: str | None = None,
         tracks_usage: bool | None = None,
         callbacks: Mapping[str, bool] | None = None,
     ) -> RouterCall[_SuccessReportSteps]: ...
-    # Count a success against any id, driven like `report_failure`; `done` carries `counted`.
+    # Count a success against any id, driven like `report_failure`; `done` carries `counted`. `used`
+    # (`{"total": int}`) settles a sync stream's tokens.
     def count_success(
-        self, id: str, callbacks: Mapping[str, bool] | None = None
+        self, id: str, used: Mapping[str, int] | None = None, callbacks: Mapping[str, bool] | None = None
     ) -> RouterCall[_SuccessReportSteps]: ...
     # Every deployment as a `model_list` entry, in config order.
     def deployments(self) -> list[dict[str, JsonValue]]: ...

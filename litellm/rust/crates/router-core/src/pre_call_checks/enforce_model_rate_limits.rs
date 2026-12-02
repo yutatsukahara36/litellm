@@ -257,10 +257,9 @@ pub(crate) async fn admit(
 /// The `settle` stage: logged tokens count against the deployment's token windows.
 pub(crate) async fn settle(cache: &impl RouterCache, settled: &Settled<'_>, now: SystemTime) {
     match settled {
-        Settled::Logged {
-            deployment,
-            total_tokens,
-        } => count_tokens(cache, deployment, *total_tokens, now).await,
+        Settled::Logged { deployment, used } => {
+            count_tokens(cache, deployment, used.total, now).await
+        }
     }
 }
 

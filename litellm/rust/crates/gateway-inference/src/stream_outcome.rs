@@ -18,6 +18,7 @@ use litellm_host::{call::CallOutput, interceptors::Cost, protocol::Protocol};
 use litellm_inference::Error as InferenceError;
 use litellm_router_core::{
     AttemptError, Deployment, FailureKind, FailureReport, Router, RouterCache, SuccessReport,
+    TokensUsed,
 };
 
 use crate::{
@@ -248,7 +249,7 @@ pub(crate) fn reporting_outcome<H: routing::Host>(
                 cost.clone(),
             );
             async move {
-                let total_tokens = match outcome {
+                let total = match outcome {
                     Outcome::Ended(counted) | Outcome::Dropped(counted) => {
                         counted.with_priced_output(cost.as_ref()).total()
                     }
@@ -261,8 +262,8 @@ pub(crate) fn reporting_outcome<H: routing::Host>(
                     .report_success(
                         &*routing,
                         &deployment.id,
-                        total_tokens as f64,
-                        0.0,
+                        TokensUsed { total },
+                        Some(0),
                         SuccessReport::default(),
                     )
                     .await;

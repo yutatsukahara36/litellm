@@ -321,18 +321,25 @@ pub struct Attempt {
     pub provider_refused_window: bool,
 }
 
+/// The tokens a provider reported for one answer, which the host reads off the answer whatever
+/// its shape. The core counts them against the deployment's usage and its checks' token windows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct TokensUsed {
+    /// Prompt plus completion tokens.
+    pub total: u64,
+}
+
 /// What a successful attempt returns: the host's own response, which the core hands back
 /// unread, and the facts the core records the outcome by.
 #[derive(Clone, Debug)]
 pub struct Served<R> {
     pub response: R,
-    /// Prompt plus completion tokens, counted against the deployment's per-minute usage.
-    pub total_tokens: u64,
+    pub used: TokensUsed,
     /// A response the provider blocked, which the router may raise to fall back.
     pub blocked: Option<Blocked>,
     /// A stream the host reports the outcome of when it ends ([`crate::Router::report_success`],
     /// [`crate::Router::report_failure`]), or a realtime session, whose success the host counts
-    /// only when it ended cleanly: the attempt counts its request and `total_tokens` now, and no
+    /// only when it ended cleanly: the attempt counts its request and `used` now, and no
     /// success.
     pub deferred: bool,
     /// Whether the attempt counts against the deployment's per-minute usage, when the host knows
@@ -343,10 +350,10 @@ pub struct Served<R> {
 }
 
 impl<R> Served<R> {
-    pub fn new(response: R, total_tokens: u64) -> Self {
+    pub fn new(response: R, used: TokensUsed) -> Self {
         Self {
             response,
-            total_tokens,
+            used,
             blocked: None,
             deferred: false,
             tracks_usage: None,

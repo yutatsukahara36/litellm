@@ -1415,6 +1415,21 @@ async def test_headers_reflect_usage_counted_by_earlier_requests():
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("router_minute_pinned")
+async def test_a_messages_reply_counts_its_tokens_toward_its_model_group_usage():
+    router = _rpm_tpm_router("messages-usage")
+
+    reply = await router.aanthropic_messages(
+        model="gpt-5-mini", messages=[{"role": "user", "content": "hi"}], max_tokens=10, mock_response="pong"
+    )
+
+    assert await router.get_model_group_usage("gpt-5-mini") == (
+        reply["usage"]["input_tokens"] + reply["usage"]["output_tokens"],
+        1,
+    )
+
+
+@pytest.mark.asyncio
 async def test_get_model_group_io_token_usage_sums_across_deployments():
     """
     get_model_group_io_token_usage must sum ITPM/OTPM across every deployment
