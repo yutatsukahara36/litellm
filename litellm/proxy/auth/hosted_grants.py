@@ -118,6 +118,7 @@ class HostedCatalog:
 @dataclass(frozen=True, slots=True)
 class HostedIdentity:
     access: HostedAccess
+    grant_expires_at: datetime
 
 
 @dataclass(frozen=True, slots=True)
@@ -309,7 +310,7 @@ class HostedRequest:
         if operation == "models":
             return HostedCatalog(state.access, tuple(sorted(state.targets, key=lambda target: target.model_id)))
         if operation == "identity":
-            return HostedIdentity(state.access)
+            return HostedIdentity(state.access, state.grant_expires_at)
         target: Final = next((target for target in state.targets if target.model_id == model_id), None)
         if target is None:
             return HostedRefusal("model_not_allowed")

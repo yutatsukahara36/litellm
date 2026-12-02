@@ -566,6 +566,30 @@ def enforce_user_semantic_cache_admin(caller: UserAPIKeyAuth, requested: object,
     validate_semantic_cache_metadata(requested, stored)
 
 
+def enforce_user_scim_metadata_readonly(requested: object, stored: object) -> None:
+    requested_fields: Final = as_str_mapping(requested) or {}
+    stored_fields: Final = as_str_mapping(stored) or {}
+    if any(name.startswith("scim_") and value != stored_fields.get(name) for name, value in requested_fields.items()):
+        raise HTTPException(status_code=403, detail={"error": "SCIM metadata is read-only on user management routes."})
+
+
+def preserve_scim_metadata(requested: object, stored: object) -> Mapping[str, object]:
+    requested_fields: Final = as_str_mapping(requested) or {}
+    stored_fields: Final = as_str_mapping(stored) or {}
+    return {
+        **{name: value for name, value in requested_fields.items() if not name.startswith("scim_")},
+        **{name: value for name, value in stored_fields.items() if name.startswith("scim_")},
+    }
+
+
+def _changes_user_metadata(data: UpdateUserRequest | UpdateUserRequestNoUserIDorEmail) -> bool:
+    return bool(
+        data.model_fields_set.intersection(
+            ("metadata", *LiteLLM_ManagementEndpoint_MetadataFields, *LiteLLM_ManagementEndpoint_MetadataFields_Premium)
+        )
+    )
+
+
 @router.post(
     "/user/new",
     tags=["Internal User management"],
@@ -1534,7 +1558,7 @@ def _update_internal_user_params(
     fields_set: Final = data.fields_set() if hasattr(data, "fields_set") else set()
 
     for k, v in data_json.items():
-        if k in ("max_budget", "budget_duration", "tpm_limit", "rpm_limit", "budget_limits", "rollover_max_budget"):
+        if k in ("max_budget", "budget_duration", "tpm_limit", "rpm_limit", "budget_limits", "rollover_max_budget", "metadata"):
             if k in fields_set:
                 non_default_values[k] = v
         elif k == "model_max_budget":
@@ -1711,12 +1735,13 @@ async def _write_user_update(
     original: LiteLLM_UserTable | None,
 ) -> Mapping[str, object] | None:
     changes_rollover: Final = bool(data.keys() & ROLLOVER_BUDGET_FIELDS)
-    if "budget_limits" not in data and not changes_rollover:
+    rebase_scim: Final = "metadata" in data and original is not None
+    if "budget_limits" not in data and not changes_rollover and not rebase_scim:
         return cast(  # cast-ok: the user branch returns a user_id/data dictionary
             "Mapping[str, object] | None",
             await prisma_client.update_data(user_id=user_id, data=data, table_name="user"),
         )
-    if data.keys() & ROLLOVER_BUDGET_FIELDS == {"max_budget"} and "budget_limits" not in data:
+    if data.keys() & ROLLOVER_BUDGET_FIELDS == {"max_budget"} and "budget_limits" not in data and not rebase_scim:
         uncapped: Final = await _user_table(prisma_client).update(
             where={"user_id": user_id, "rollover_max_budget": None}, data=prisma_client.jsonify_object(data)
         )
@@ -1724,18 +1749,34 @@ async def _write_user_update(
             return {"user_id": user_id, "data": uncapped}
     async with prisma_client.tx() as transaction:
         lock_tx: Final = cast("BudgetLimitsTransaction", transaction)  # cast-ok: Prisma implements raw queries
+        metadata_rows: Final = (
+            await lock_tx.query_raw(
+                'SELECT metadata FROM "LiteLLM_UserTable" WHERE user_id = $1 FOR UPDATE', user_id
+            )
+            if rebase_scim else ()
+        )
+        if rebase_scim and not metadata_rows:
+            raise HTTPException(status_code=403, detail={"error": "The user is no longer active."})
+        write_data: Final = (
+            {**data, "metadata": preserve_scim_metadata(data.get("metadata"), metadata_rows[0].get("metadata"))}
+            if rebase_scim else data
+        )
         if changes_rollover:
             rows: Final = await lock_tx.query_raw(_LOCK_USER_ROLLOVER_SQL, user_id)
-            validate_rollover_budget_patch(data, rows[0] if rows else {})
+            validate_rollover_budget_patch(write_data, rows[0] if rows else {})
         rebased: Final = await rebase_budget_limits_update(
             lock_tx,
             "LiteLLM_UserTable",
             user_id,
             original.budget_limits if original is not None else None,
-            prisma_client.jsonify_object(data),
+            prisma_client.jsonify_object(write_data),
         )
-        row: Final = await user_tx_db(transaction).upsert(
-            where={"user_id": user_id}, data={"create": rebased, "update": rebased}
+        row: Final = (
+            await user_tx_db(transaction).update(where={"user_id": user_id}, data=rebased)
+            if rebase_scim
+            else await user_tx_db(transaction).upsert(
+                where={"user_id": user_id}, data={"create": rebased, "update": rebased}
+            )
         )
     return {"user_id": user_id, "data": row}
 
@@ -1844,17 +1885,22 @@ async def _update_single_user_helper(
     )
 
     if "metadata" in non_default_values:
+        enforce_user_scim_metadata_readonly(
+            attribute_or_none(user_request, "metadata"),
+            attribute_or_none(existing_user_row, "metadata"),
+        )
         enforce_user_semantic_cache_admin(
             user_api_key_dict,
             attribute_or_none(user_request, "metadata"),
             attribute_or_none(existing_user_row, "metadata"),
         )
 
-    non_default_values = prepare_metadata_fields(
-        data=user_request,
-        non_default_values=non_default_values,
-        existing_metadata=existing_metadata or {},
-    )
+    if _changes_user_metadata(user_request):
+        non_default_values = prepare_metadata_fields(
+            data=user_request,
+            non_default_values=non_default_values,
+            existing_metadata=existing_metadata or {},
+        )
 
     # Reject NaN/±inf spend before it can reach the DB / spend counter.
     validate_finite_spend(non_default_values.get("spend"))
@@ -2285,7 +2331,15 @@ async def bulk_user_update(
         non_default_values.pop("user_id", None)
         non_default_values.pop("user_email", None)
 
-        shared_values: Final = MappingProxyType({k: v for k, v in non_default_values.items() if k != "budget_limits"})
+        shared_values: Final = MappingProxyType(
+            {
+                k: v for k, v in non_default_values.items()
+                if k not in (
+                    "budget_limits", "metadata",
+                    *LiteLLM_ManagementEndpoint_MetadataFields, *LiteLLM_ManagementEndpoint_MetadataFields_Premium,
+                )
+            }
+        )
 
         successful_updates = 0
         failed_updates: Final = 0
@@ -2296,6 +2350,21 @@ async def bulk_user_update(
             async with prisma_client.tx() as transaction:
                 _ = await transaction.query_raw(_LOCK_ALL_USERS_SQL)
                 locked_users: Final = await user_tx_db(transaction).find_many(order={"created_at": "desc"})
+                metadata_by_user: Final = {
+                    user.user_id: preserve_scim_metadata(
+                        prepare_metadata_fields(
+                            data=data.user_updates,
+                            non_default_values=dict(non_default_values),
+                            existing_metadata=dict(as_str_mapping(user.metadata) or {}),
+                        )["metadata"],
+                        user.metadata,
+                    )
+                    for user in locked_users
+                    if _changes_user_metadata(data.user_updates)
+                }
+                if "metadata" in non_default_values:
+                    for stored_user in locked_users:
+                        enforce_user_scim_metadata_readonly(data.user_updates.metadata, stored_user.metadata)
                 if shared_values.keys() & ROLLOVER_BUDGET_FIELDS:
                     for stored_user in locked_users:
                         validate_rollover_budget_patch(
@@ -2319,6 +2388,10 @@ async def bulk_user_update(
                             if "model_max_budget" in shared_values
                             else dict(shared_values)
                         ),
+                    )
+                for user_id, metadata in metadata_by_user.items():
+                    _ = await user_tx_db(transaction).update(
+                        where={"user_id": user_id}, data={"metadata": json.dumps(metadata)}
                     )
                 for windows_json in frozenset(windows_by_user.values()):
                     _ = await update_many_in(
@@ -2359,6 +2432,7 @@ async def bulk_user_update(
                         updated_user={
                             "user_id": user.user_id,
                             **non_default_values,
+                            **({"metadata": metadata_by_user[user.user_id]} if user.user_id in metadata_by_user else {}),
                             **(
                                 {"budget_limits": _JSON_VALUE_ADAPTER.validate_json(windows_by_user[user.user_id])}
                                 if user.user_id in windows_by_user

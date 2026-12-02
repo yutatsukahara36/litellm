@@ -498,6 +498,7 @@ model LiteLLM_DeletedTeamTable {
 
 // Track spend, rate limit, budget Users
 model LiteLLM_UserTable {
+    hosted_oauth_subject LiteLLM_HostedOAuthSubject?
     rollover_max_budget Float?
     rollover_credit Float?
     budget_limits Json?
@@ -537,6 +538,89 @@ model LiteLLM_UserTable {
     invitations_updated LiteLLM_InvitationLink[] @relation("UpdatedBy")
     invitations_user    LiteLLM_InvitationLink[] @relation("UserId")
     object_permission LiteLLM_ObjectPermissionTable?   @relation(fields: [object_permission_id], references: [object_permission_id])
+}
+
+model LiteLLM_HostedOAuthClient {
+  id String @id @default(uuid())
+  displayName String
+  issuer String
+  redirectUri String
+  secretHash String @unique
+  scopes String[]
+  createdBy String
+  createdAt DateTime @default(now()) @client.Timestamptz(6)
+  disabledAt DateTime? @client.Timestamptz(6)
+  codes LiteLLM_HostedOAuthCode[]
+  grants LiteLLM_HostedOAuthGrant[]
+}
+
+model LiteLLM_HostedOAuthSubject {
+  sub String @id @default(uuid())
+  version Int @default(1)
+  userId String? @unique
+  user LiteLLM_UserTable? @relation(fields: [userId], references: [user_id], onDelete: SetNull, onUpdate: Restrict)
+  createdAt DateTime @default(now()) @client.Timestamptz(6)
+  codes LiteLLM_HostedOAuthCode[]
+  grants LiteLLM_HostedOAuthGrant[]
+}
+
+model LiteLLM_HostedOAuthCode {
+  codeHash String @id
+  flowHash String @unique
+  clientId String
+  client LiteLLM_HostedOAuthClient @relation(fields: [clientId], references: [id], onDelete: Restrict)
+  subjectId String
+  subjectVersion Int
+  subject LiteLLM_HostedOAuthSubject @relation(fields: [subjectId], references: [sub], onDelete: Restrict)
+  redirectUri String
+  s256Challenge String
+  audience String
+  scopes String[]
+  teamId String
+  payerId String
+  expiresAt DateTime @client.Timestamptz(6)
+  consumedAt DateTime? @client.Timestamptz(6)
+  issuedGrantId String?
+  @@index([expiresAt])
+}
+
+model LiteLLM_HostedOAuthGrant {
+  id String @id @default(uuid())
+  version Int @default(1)
+  clientId String
+  client LiteLLM_HostedOAuthClient @relation(fields: [clientId], references: [id], onDelete: Restrict)
+  subjectId String
+  subjectVersion Int
+  subject LiteLLM_HostedOAuthSubject @relation(fields: [subjectId], references: [sub], onDelete: Restrict)
+  teamId String
+  payerId String
+  audience String
+  scopes String[]
+  refreshGeneration Int @default(0)
+  createdAt DateTime @default(now()) @client.Timestamptz(6)
+  lastRefreshAt DateTime @client.Timestamptz(6)
+  expiresAt DateTime @client.Timestamptz(6)
+  revokedAt DateTime? @client.Timestamptz(6)
+  revocationReason String?
+  tokens LiteLLM_HostedOAuthToken[]
+  @@index([clientId])
+  @@index([subjectId])
+  @@index([expiresAt])
+}
+
+model LiteLLM_HostedOAuthToken {
+  id String @id @default(uuid())
+  tokenHash String @unique
+  kind String
+  grantId String
+  grant LiteLLM_HostedOAuthGrant @relation(fields: [grantId], references: [id], onDelete: Restrict)
+  grantVersion Int
+  generation Int
+  issuedAt DateTime @client.Timestamptz(6)
+  expiresAt DateTime @client.Timestamptz(6)
+  consumedAt DateTime? @client.Timestamptz(6)
+  @@unique([grantId, kind, generation])
+  @@index([expiresAt])
 }
 
 model LiteLLM_ObjectPermissionTable {

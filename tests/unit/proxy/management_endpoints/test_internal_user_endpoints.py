@@ -38,8 +38,10 @@ from litellm.proxy.management_endpoints.internal_user_endpoints import (
     _resolve_org_filter_for_user_search,
     _resolve_user_email_metadata,
     _update_internal_user_params,
+    enforce_user_scim_metadata_readonly,
     get_users,
     new_user,
+    preserve_scim_metadata,
     ui_view_users,
 )
 from litellm.proxy.proxy_server import app
@@ -56,6 +58,24 @@ from tests.unit.proxy.management_endpoints.jwt_key_mapping_doubles import (
 from tests.unit.proxy.rust_auth_stores import RustAuthStores, install_rust_auth_stores
 
 client = TestClient(app)
+
+
+@pytest.mark.parametrize("requested", ({"scim_active": True}, {"scim_active": None}, {"scim_external_id": "different"}))
+def test_self_update_cannot_change_directory_owned_metadata(requested: dict[str, object]) -> None:
+    with pytest.raises(HTTPException) as error:
+        enforce_user_scim_metadata_readonly(requested, {"scim_active": False, "scim_external_id": "original"})
+    assert error.value.status_code == 403
+
+
+def test_unchanged_directory_metadata_can_be_resubmitted() -> None:
+    assert enforce_user_scim_metadata_readonly({"scim_active": False}, {"scim_active": False}) is None
+
+
+def test_unrelated_metadata_update_preserves_current_directory_state() -> None:
+    assert preserve_scim_metadata(
+        {"scim_active": True, "display_color": "blue", "scim_external_id": "stale"},
+        {"scim_active": False, "scim_external_id": "current"},
+    ) == {"display_color": "blue", "scim_active": False, "scim_external_id": "current"}
 
 
 @pytest.fixture
@@ -2618,14 +2638,58 @@ async def test_user_model_budget_update_by_email_refreshes_cached_user(mocker: M
 
     assert prisma_client.update_data.call_args.kwargs["data"]["model_max_budget"] == {}
     assert "max_budget" not in prisma_client.update_data.call_args.kwargs["data"]
+    assert "metadata" not in prisma_client.update_data.call_args.kwargs["data"]
     assert await cache.async_get_cache(key=AuthObject.user(saved_user.user_id), model_type=LiteLLM_UserTable) is None
     broadcast.assert_awaited_once_with(cache_key=saved_user.user_id)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("metadata", (None, {}, {"department": "engineering"}, {"scim_active": True}))
+async def test_bulk_metadata_updates_preserve_each_users_directory_state(
+    mocker: MockerFixture, metadata: dict[str, object] | None
+) -> None:
+    from litellm.proxy.management_endpoints.internal_user_endpoints import bulk_user_update
+    from litellm.types.proxy.management_endpoints.internal_user_endpoints import BulkUpdateUserRequest
+
+    users: Final = (
+        LiteLLM_UserTable(user_id="disabled-user", metadata={"scim_active": False, "department": "old"}),
+        LiteLLM_UserTable(user_id="active-user", metadata={"scim_active": True, "department": "old"}),
+    )
+    prisma: Final = mocker.MagicMock()
+    _serve_locked_user_delete(prisma, *users)
+    prisma.db.litellm_usertable.update = mocker.AsyncMock()
+    prisma.db.litellm_usertable.update_many = mocker.AsyncMock()
+    mocker.patch(
+        "litellm.proxy.proxy_server.prisma_client", prisma
+    )  # test-quality-ok: isolate the database dependency
+    mocker.patch(
+        "litellm.proxy.common_utils.cache_invalidation_pubsub.publish_cache_invalidation",
+        new_callable=mocker.AsyncMock,
+    )  # test-quality-ok: keep the Redis publication boundary offline
+    request: Final = BulkUpdateUserRequest(all_users=True, user_updates={"metadata": metadata})
+    admin: Final = UserAPIKeyAuth(user_id="directory-admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+    if metadata == {"scim_active": True}:
+        with pytest.raises(HTTPException) as error:
+            await bulk_user_update(data=request, user_api_key_dict=admin, litellm_changed_by=None)
+        assert error.value.status_code == 403
+        prisma.db.litellm_usertable.update.assert_not_awaited()
+        prisma.db.litellm_usertable.update_many.assert_not_awaited()
+        return
+    result: Final = await bulk_user_update(data=request, user_api_key_dict=admin, litellm_changed_by=None)
+    expected: Final = {
+        user.user_id: {**(metadata or {}), "scim_active": user.metadata["scim_active"]} for user in users
+    }
+    assert {
+        call.kwargs["where"]["user_id"]: json.loads(call.kwargs["data"]["metadata"])
+        for call in prisma.db.litellm_usertable.update.await_args_list
+    } == expected
+    assert {item.user_id: item.updated_user["metadata"] for item in result.results} == expected
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("by_email", [False, True])
 @pytest.mark.parametrize("active", [False, True, None])
-async def test_user_status_update_refreshes_cached_user(
+async def test_user_management_cannot_change_directory_status(
     mocker: MockerFixture, by_email: bool, active: bool | None
 ) -> None:
     from litellm.proxy._types import LiteLLM_UserTable
@@ -2641,6 +2705,10 @@ async def test_user_status_update_refreshes_cached_user(
     prisma_client.db.litellm_usertable.find_first = mocker.AsyncMock(return_value=saved_user)
     prisma_client.get_data = mocker.AsyncMock(return_value=[saved_user])
     prisma_client.update_data = mocker.AsyncMock(return_value={"user_id": saved_user.user_id, "data": saved_user})
+    prisma_client.jsonify_object = PrismaClient.jsonify_object.__get__(prisma_client)
+    transaction: Final = prisma_client.tx.return_value.__aenter__.return_value
+    transaction.query_raw = mocker.AsyncMock(return_value=[saved_user.model_dump()])
+    transaction.litellm_usertable.update = mocker.AsyncMock(return_value=saved_user)
     mocker.patch(
         "litellm.proxy.proxy_server.prisma_client", prisma_client
     )  # test-quality-ok: substitute the database dependency
@@ -2654,19 +2722,25 @@ async def test_user_status_update_refreshes_cached_user(
         new_callable=mocker.AsyncMock,
     )
 
-    await _update_single_user_helper(
-        user_request=UpdateUserRequest(
-            user_id=None if by_email else saved_user.user_id,
-            user_email=saved_user.user_email if by_email else None,
-            metadata={"department": "engineering"} if active is None else {"scim_active": active},
-        ),
-        user_api_key_dict=UserAPIKeyAuth(user_id="admin-spruce", user_role=LitellmUserRoles.PROXY_ADMIN),
+    request: Final = UpdateUserRequest(
+        user_id=None if by_email else saved_user.user_id,
+        user_email=saved_user.user_email if by_email else None,
+        metadata={"department": "engineering"} if active is None else {"scim_active": active},
     )
+    admin: Final = UserAPIKeyAuth(user_id="admin-spruce", user_role=LitellmUserRoles.PROXY_ADMIN)
+    if active is not None:
+        with pytest.raises(HTTPException) as error:
+            await _update_single_user_helper(user_request=request, user_api_key_dict=admin)
+        assert error.value.status_code == 403
+        prisma_client.update_data.assert_not_awaited()
+        transaction.litellm_usertable.update.assert_not_awaited()
+        broadcast.assert_not_awaited()
+        return
 
-    assert prisma_client.update_data.call_args.kwargs["user_id"] == saved_user.user_id
-    assert prisma_client.update_data.call_args.kwargs["data"]["metadata"] == (
-        {"department": "engineering"} if active is None else {"scim_active": active}
-    )
+    await _update_single_user_helper(user_request=request, user_api_key_dict=admin)
+    written: Final = transaction.litellm_usertable.update.call_args.kwargs
+    assert written["where"] == {"user_id": saved_user.user_id}
+    assert json.loads(written["data"]["metadata"]) == {"department": "engineering", "scim_active": False}
     assert await cache.async_get_cache(key=AuthObject.user(saved_user.user_id), model_type=LiteLLM_UserTable) is None
     broadcast.assert_awaited_once_with(cache_key=saved_user.user_id)
 

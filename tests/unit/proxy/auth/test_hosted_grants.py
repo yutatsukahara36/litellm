@@ -437,7 +437,9 @@ async def test_reader_cancellation_propagates(at_release: bool) -> None:
 @pytest.mark.asyncio
 async def test_identity_is_nonsecret_and_cannot_admit_a_second_operation() -> None:
     authorizer: Final = CurrentPolicy(_state()).authorizer()
-    assert await authorizer.authorize(TOKEN, "GET", "/hosted/oauth/identity") == HostedIdentity(_state().access)
+    assert await authorizer.authorize(TOKEN, "GET", "/hosted/oauth/identity") == HostedIdentity(
+        _state().access, _state().grant_expires_at
+    )
     assert await authorizer.authorize(TOKEN, "POST", "/v1/responses", MODEL) == HostedRefusal("invalid_admission")
 
 
