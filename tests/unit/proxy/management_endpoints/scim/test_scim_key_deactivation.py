@@ -46,7 +46,7 @@ def _build_prisma_with_keys(user_keys, mock_user=None, updated_user=None):
         yield mock_db
 
     mock_client.tx = tx
-    mock_db.query_raw = AsyncMock(return_value=[])
+    mock_db.query_raw = AsyncMock(return_value=[{"metadata": mock_user.metadata}] if mock_user is not None else [])
     if mock_user is not None:
         mock_db.litellm_usertable.find_unique = AsyncMock(return_value=mock_user)
     mock_db.litellm_usertable.find_many = AsyncMock(return_value=[mock_user] if mock_user is not None else [])
@@ -600,7 +600,7 @@ async def test_scim_status_write_refreshes_user_cache(
                 Operations=[SCIMPatchOperation(op="replace", path="active", value=active)]
             ))
         )
-        if failure == "write" or (failure == "keys" and status_change):
+        if failure in {"write", "keys"}:
             with pytest.raises(ProxyException, match="status write failed" if failure == "write" else "key update failed"):
                 await request
         else:

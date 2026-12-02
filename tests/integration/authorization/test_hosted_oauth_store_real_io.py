@@ -5,6 +5,7 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Final
+from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
@@ -31,11 +32,13 @@ from litellm.proxy.management_endpoints.internal_user_endpoints import (
 )
 from litellm.proxy.management_endpoints.scim.scim_v2 import (
     _write_scim_user_update,  # pyright: ignore[reportPrivateUsage]  # Exercise the shared SCIM lifecycle writer.
+    patch_user,
 )
 from litellm.proxy.management_endpoints.ui_sso import (
     _persist_cli_sso_user_metadata,  # pyright: ignore[reportPrivateUsage]  # Exercise the real SSO metadata transaction.
 )
 from litellm.proxy.utils import PrismaClient
+from litellm.types.proxy.management_endpoints.scim_v2 import SCIMPatchOp, SCIMPatchOperation
 from tests.integration._support.prisma_clients import connected_proxy_prisma
 
 ISSUER: Final = "https://gateway.example.test"
@@ -392,6 +395,32 @@ async def test_stale_scim_profile_cannot_reactivate_a_user(case: Case) -> None:
     ) == HostedOAuthError("invalid_grant")
     new_grant: Final = await case.grant()
     assert (await case.read(new_grant)).grant.subject_enabled
+
+
+@pytest.mark.parametrize("path", (
+    "urn:ietf:params:scim:schemas:core:2.0:User:active",
+    "URN:IETF:PARAMS:SCIM:SCHEMAS:CORE:2.0:USER:ACTIVE",
+))
+@pytest.mark.parametrize("pathless", (False, True))
+@pytest.mark.asyncio
+async def test_qualified_scim_deactivation_revokes_grants_and_refuses_fresh_consent(
+    case: Case, path: str, pathless: bool,
+) -> None:
+    issued: Final = await case.grant()
+    operation: Final = (
+        SCIMPatchOperation(op="replace", value={path: False})
+        if pathless else SCIMPatchOperation(op="replace", path=path, value=False)
+    )
+    with patch("litellm.proxy.proxy_server.prisma_client", case.database):
+        response: Final = await patch_user(case.user_id, SCIMPatchOp(Operations=[operation]))
+    assert response.active is False
+    assert await case.first.subject_for_login(case.user_id) == HostedOAuthError("access_denied")
+    inactive: Final = await case.read(issued)
+    assert not inactive.grant.subject_enabled
+    assert inactive.grant.revoked
+    assert await case.second.rotate(
+        case.credentials, refresh_token=issued.tokens.refresh.value.get_secret_value(), resource=RESOURCE,
+    ) == HostedOAuthError("invalid_grant")
 
 
 @pytest.mark.asyncio

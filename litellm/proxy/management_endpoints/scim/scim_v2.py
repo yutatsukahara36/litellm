@@ -2622,13 +2622,17 @@ def _handle_generic_metadata(path: str, op_type: str, value: object, metadata: d
         metadata[path] = value
 
 
+def _is_active_patch_path(path: str) -> bool:
+    return path.lower() in {"active", "urn:ietf:params:scim:schemas:core:2.0:user:active"}
+
+
 def _patch_changes_active(op: SCIMPatchOperation) -> bool:
     value: Final[object] = TypeAdapter(object).validate_python(op.value)
     return (
-        (isinstance(op.path, str) and op.path.lower() == "active")
+        (isinstance(op.path, str) and _is_active_patch_path(op.path))
         or (
             not op.path and isinstance(value, dict)
-            and any(key.lower() == "active" for key in _JSON_OBJECT_ADAPTER.validate_python(value))
+            and any(_is_active_patch_path(key) for key in _JSON_OBJECT_ADAPTER.validate_python(value))
         )
     )
 
@@ -2668,7 +2672,7 @@ def _apply_patch_ops(
                 if _enterprise_extension_sub_path(key) is not None:
                     continue
                 key_lower = key.lower()
-                if key_lower == "active":
+                if _is_active_patch_path(key):
                     metadata["scim_active"] = _active_patch_value(op_type, val)
                 elif key_lower == "displayname":
                     _handle_displayname_update(op_type, val, update_data)
@@ -2692,7 +2696,7 @@ def _apply_patch_ops(
             _handle_displayname_update(op_type, value, update_data)
         elif path == "externalid":
             _handle_externalid_update(op_type, value, update_data)
-        elif path == "active":
+        elif _is_active_patch_path(path):
             metadata["scim_active"] = _active_patch_value(op_type, value)
         elif path in ("name.givenname", "name.familyname"):
             _handle_name_update(path, op_type, value, scim_metadata)

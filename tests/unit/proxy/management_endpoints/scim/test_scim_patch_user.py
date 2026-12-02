@@ -21,6 +21,12 @@ from litellm.types.proxy.management_endpoints.scim_v2 import (
 )
 
 
+def _metadata_transaction(prisma: MagicMock, user: LiteLLM_UserTable) -> None:
+    transaction: Final = prisma.tx.return_value.__aenter__.return_value
+    transaction.query_raw = AsyncMock(return_value=[{"metadata": user.metadata}])
+    transaction.litellm_usertable = prisma.db.litellm_usertable
+
+
 @pytest.mark.asyncio
 async def test_patch_user_updates_fields():
     mock_user = LiteLLM_UserTable(
@@ -48,6 +54,7 @@ async def test_patch_user_updates_fields():
     mock_db = MagicMock()
     mock_client.db = mock_db
     mock_db.litellm_usertable.find_unique = AsyncMock(return_value=mock_user)
+    _metadata_transaction(mock_client, mock_user)
     mock_db.litellm_usertable.update = AsyncMock(side_effect=mock_update)
     mock_db.litellm_teamtable.find_unique = AsyncMock(return_value=None)
     # active=False triggers cascading key-block. No keys here, so return [].
@@ -114,6 +121,7 @@ async def test_patch_user_manages_group_memberships():
     mock_client.db = mock_db
     mock_client.writer_db = mock_client.db
     mock_db.litellm_usertable.find_unique = AsyncMock(return_value=mock_user)
+    _metadata_transaction(mock_client, mock_user)
     mock_db.litellm_usertable.update = AsyncMock(side_effect=mock_update)
     mock_db.litellm_teamtable.find_unique = AsyncMock(return_value=None)
     mock_db.litellm_teamtable.find_many = AsyncMock(return_value=_team_rows(("new-team", "old-team")))
@@ -205,6 +213,7 @@ async def test_patch_user_deprovision_without_path():
     mock_db = MagicMock()
     mock_client.db = mock_db
     mock_db.litellm_usertable.find_unique = AsyncMock(return_value=mock_user)
+    _metadata_transaction(mock_client, mock_user)
     mock_db.litellm_usertable.update = AsyncMock(side_effect=mock_update)
     mock_db.litellm_verificationtoken.find_many = AsyncMock(return_value=[])
     mock_db.litellm_verificationtoken.update_many = AsyncMock(return_value=None)
@@ -284,6 +293,7 @@ async def test_patch_user_multiple_fields_without_path():
     mock_db = MagicMock()
     mock_client.db = mock_db
     mock_db.litellm_usertable.find_unique = AsyncMock(return_value=mock_user)
+    _metadata_transaction(mock_client, mock_user)
     mock_db.litellm_usertable.update = AsyncMock(side_effect=mock_update)
     mock_db.litellm_verificationtoken.find_many = AsyncMock(return_value=[])
     mock_db.litellm_verificationtoken.update_many = AsyncMock(return_value=None)
@@ -858,6 +868,7 @@ async def test_patch_user_ignores_a_group_with_no_team_named_like_the_scim_admin
     mock_client: Final = MagicMock()
     mock_client.writer_db = mock_client.db
     mock_client.db.litellm_usertable.find_unique = AsyncMock(return_value=mock_user)
+    _metadata_transaction(mock_client, mock_user)
     mock_client.db.litellm_usertable.update = AsyncMock(return_value=mock_user)
     mock_client.db.litellm_teamtable.find_many = AsyncMock(return_value=[])
     mock_client.db.litellm_teamtable.find_unique = AsyncMock(return_value=None)
@@ -893,6 +904,7 @@ async def test_patch_user_deactivates_and_blocks_keys_when_a_group_has_no_team()
     mock_client.db = mock_db
     mock_client.writer_db = mock_client.db
     mock_db.litellm_usertable.find_unique = AsyncMock(return_value=mock_user)
+    _metadata_transaction(mock_client, mock_user)
 
     async def mock_update(*, where: Mapping[str, object], data: Mapping[str, object]) -> LiteLLM_UserTable:
         assert where == {"user_id": "user-leaver"}
@@ -933,6 +945,7 @@ async def test_patch_user_pathless_enterprise_extension_merges_existing_metadata
     mock_db: Final = MagicMock()
     mock_client.db = mock_db
     mock_db.litellm_usertable.find_unique = AsyncMock(return_value=mock_user)
+    _metadata_transaction(mock_client, mock_user)
 
     async def mock_update(*, where: Mapping[str, object], data: Mapping[str, object]) -> LiteLLM_UserTable:
         assert where == {"user_id": "user-mva"}
