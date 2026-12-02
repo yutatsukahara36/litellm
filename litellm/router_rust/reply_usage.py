@@ -6,7 +6,7 @@ from pydantic import BaseModel, ConfigDict, NonNegativeInt
 
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
-from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import response_io_usage
+from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import response_io_usage, usage_io_split
 
 
 class IoUsage(BaseModel):
@@ -50,7 +50,10 @@ def usage_tokens(usage: object) -> TokensUsed | None:
         (_count(normalized_usage, "prompt_tokens") or _count(normalized_usage, "input_tokens"))
         + (_count(normalized_usage, "completion_tokens") or _count(normalized_usage, "output_tokens"))
     )
-    return TokensUsed(total=total) if total else None
+    split: Final = usage_io_split(usage)
+    if split is None:
+        return TokensUsed(total=total) if total else None
+    return TokensUsed(total=total, io=IoUsage(input=split[0], output=split[1]))
 
 
 def _count(usage: object, name: str) -> int:
