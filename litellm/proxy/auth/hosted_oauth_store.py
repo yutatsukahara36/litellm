@@ -176,7 +176,7 @@ LEFT JOIN "LiteLLM_TeamTable" t ON t.team_id = g."teamId"
 
 
 _SCHEMA_PROOF_SQL: Final = """
-SELECT t.tgname AS name, p.prosrc AS body,
+SELECT t.tgname AS name, p.prosrc AS body, n.nspname AS database_schema,
        replace(pg_get_triggerdef(t.oid), format('%I.', n.nspname), '') AS definition,
        (
            t.tgenabled IN ('O', 'A') AND NOT t.tgisinternal
@@ -218,7 +218,7 @@ _SCHEMA_PROOFS: Final = frozenset({
     ),
     (
         "litellm_hosted_scim_deactivate",
-        "27368aa6f402d72929070d3a6e444af25ea6515728bb08e94b0b1303278904aa",
+        "26f8cb9333b78dcbe64423750d1ea6163510a04435d80a70d82bf540bc317ace",
         'CREATE TRIGGER litellm_hosted_scim_deactivate AFTER UPDATE OF metadata ON "LiteLLM_UserTable" '
         "FOR EACH ROW WHEN ((((old.metadata -> 'scim_active'::text) IS DISTINCT FROM 'false'::jsonb) "
         "AND ((new.metadata -> 'scim_active'::text) = 'false'::jsonb))) "
@@ -231,15 +231,21 @@ class _SchemaProof(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
     name: str
     body: str
+    database_schema: str
     definition: str
     installed: bool
 
 
-async def _schema_ready(db: _SQL) -> bool:
-    rows: Final = tuple(_SchemaProof.model_validate(row) for row in await db.query_raw(_SCHEMA_PROOF_SQL))
+class _AccessRead(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    schema_proof: tuple[_SchemaProof, ...]
+    token: HostedTokenRecord | None
+
+
+def _schema_proof_valid(rows: tuple[_SchemaProof, ...], schema: str) -> bool:
     return (
         len(rows) == len(_SCHEMA_PROOFS)
-        and all(row.installed for row in rows)
+        and all(row.installed and row.database_schema == schema for row in rows)
         and frozenset(
             (
                 row.name,
@@ -249,6 +255,11 @@ async def _schema_ready(db: _SQL) -> bool:
             for row in rows
         ) == _SCHEMA_PROOFS
     )
+
+
+async def _schema_ready(db: _SQL, schema: str = "public") -> bool:
+    rows: Final = tuple(_SchemaProof.model_validate(row) for row in await db.query_raw(_SCHEMA_PROOF_SQL))
+    return _schema_proof_valid(rows, schema)
 
 
 def _grant_eligible(grant: HostedGrantRecord, issuer: str, now: datetime) -> bool:
@@ -285,13 +296,14 @@ class HostedOAuthStore:
     client: PrismaClient
     issuer: str
     clock: Callable[[], datetime]
+    schema: str = "public"
 
     async def _transaction(self, action: Callable[[_SQL], Awaitable[_T]]) -> _T | HostedOAuthError:
         if not validate_https_uri(self.issuer) or self.issuer.endswith("/"):
             return HostedOAuthError("temporarily_unavailable")
         try:
             async with self.client.writer_db.tx(max_wait=timedelta(seconds=3), timeout=timedelta(seconds=10)) as db:
-                if not await _schema_ready(db):
+                if not await _schema_ready(db, self.schema):
                     return HostedOAuthError("temporarily_unavailable")
                 return await action(db)
         except Exception:  # noqa: BLE001  # Database failures must not leak credentials or trigger a fallback auth lane.
@@ -299,7 +311,7 @@ class HostedOAuthStore:
 
     async def ready(self) -> bool:
         try:
-            return await _schema_ready(self.client.writer_db)
+            return await _schema_ready(self.client.writer_db, self.schema)
         except Exception:  # noqa: BLE001  # Missing migrations or writer access must disable hosted delegation.
             return False
 
@@ -562,15 +574,24 @@ class HostedOAuthStore:
         self, value: str, column: Literal["tokenHash", "id"]
     ) -> HostedTokenRecord | HostedOAuthError:
         try:
-            if not await _schema_ready(self.client.writer_db):
-                return HostedOAuthError("temporarily_unavailable")
             rows: Final = await self.client.writer_db.query_raw(
-                _TOKEN_SELECT_SQL + f""" WHERE tok."{column}" = $1 AND tok.kind = 'ACCESS'""",
+                f"""WITH schema_proof AS ({_SCHEMA_PROOF_SQL}),
+                         access_record AS (
+                             {_TOKEN_SELECT_SQL} WHERE tok."{column}" = $1 AND tok.kind = 'ACCESS'
+                         )
+                    SELECT
+                        (SELECT COALESCE(jsonb_agg(to_jsonb(proof)), '[]'::jsonb) FROM schema_proof proof) AS schema_proof,
+                        (SELECT to_jsonb(access) FROM access_record access) AS token""",
                 value, self.issuer,
             )
             if len(rows) != 1:
+                return HostedOAuthError("temporarily_unavailable")
+            result: Final = _AccessRead.model_validate(rows[0])
+            if not _schema_proof_valid(result.schema_proof, self.schema):
+                return HostedOAuthError("temporarily_unavailable")
+            if result.token is None:
                 return HostedOAuthError("invalid_grant")
-            record: Final = HostedTokenRecord.model_validate(rows[0])
+            record: Final = result.token
             return record if record.grant.lifecycle_valid else HostedOAuthError("temporarily_unavailable")
         except Exception:  # noqa: BLE001  # A writer read failure denies access without exposing database exception values.
             return HostedOAuthError("temporarily_unavailable")

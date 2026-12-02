@@ -2,7 +2,7 @@ import asyncio
 import base64
 import hashlib
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Final
 from uuid import uuid4
@@ -469,3 +469,47 @@ async def test_hosted_readiness_rejects_missing_or_changed_lifecycle_guards(case
         finally:
             await transaction.execute_raw("ROLLBACK TO SAVEPOINT lifecycle_guard")
     assert await case.first.ready()
+
+
+@pytest.mark.asyncio
+async def test_hosted_reads_refuse_a_database_outside_the_pinned_schema(case: Case) -> None:
+    issued: Final = await case.grant()
+    record: Final = await case.read(issued)
+    wrong_schema: Final = replace(case.second, schema="another_installation")
+    assert not await wrong_schema.ready()
+    assert await wrong_schema.read_access(token_hash=issued.tokens.access.digest) == HostedOAuthError(
+        "temporarily_unavailable"
+    )
+    assert await wrong_schema.read_access_by_id(record.id) == HostedOAuthError("temporarily_unavailable")
+    assert await wrong_schema.subject_for_login(case.user_id) == HostedOAuthError("temporarily_unavailable")
+
+
+@pytest.mark.asyncio
+async def test_scim_revocation_cannot_be_redirected_by_the_writers_search_path(case: Case) -> None:
+    issued: Final = await case.grant()
+    schema: Final = "hosted_shadow_" + uuid4().hex
+    try:
+        async with case.database.writer_db.tx() as transaction:
+            await transaction.execute_raw(f'CREATE SCHEMA "{schema}"')
+            await transaction.execute_raw(
+                f'CREATE TABLE "{schema}"."LiteLLM_HostedOAuthSubject" ("userId" TEXT, version INTEGER)'
+            )
+            await transaction.execute_raw(
+                f'INSERT INTO "{schema}"."LiteLLM_HostedOAuthSubject" VALUES ($1, 1)', case.user_id
+            )
+            await transaction.execute_raw(f'SET LOCAL search_path = "{schema}", public')
+            await transaction.execute_raw(
+                """UPDATE public."LiteLLM_UserTable"
+                   SET metadata = '{"scim_active": false}'::jsonb WHERE user_id = $1""", case.user_id,
+            )
+            shadow: Final = await transaction.query_raw(
+                f'SELECT version FROM "{schema}"."LiteLLM_HostedOAuthSubject" WHERE "userId" = $1', case.user_id
+            )
+        assert shadow == [{"version": 1}]
+        await case.database.writer_db.execute_raw(
+            """UPDATE "LiteLLM_UserTable" SET metadata = '{"scim_active": true}'::jsonb WHERE user_id = $1""",
+            case.user_id,
+        )
+        assert (await case.read(issued)).grant.revoked
+    finally:
+        await case.database.writer_db.execute_raw(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
