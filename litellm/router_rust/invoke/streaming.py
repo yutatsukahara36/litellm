@@ -2086,7 +2086,13 @@ class FallbackResponsesStreamWrapper(BaseResponsesAPIStreamingIterator):
         from litellm.responses.streaming_iterator import settle_responses_stream_after_consumer_left
 
         primary_alone: Final = self._billing_source is self._source_iterator and self._primary_partial is None
-        return await settle_responses_stream_after_consumer_left(self._source_iterator, drain=drain and primary_alone)
+        settled: Final = await settle_responses_stream_after_consumer_left(
+            self._source_iterator, drain=drain and primary_alone
+        )
+        if settled:
+            terminal: Final = getattr(self._source_iterator, "completed_response", None)
+            self.attempt.report_success(_responses_tokens_used(terminal, self._source_iterator), terminal)
+        return settled
 
     def partial_response_on_disconnect(self) -> "ResponseIncompleteEvent | None":
         from litellm.responses.streaming_iterator import partial_responses_incomplete_event_on_disconnect
@@ -2491,7 +2497,7 @@ def _reported_transcription_stream(attempt: StreamAttempt, response: object) -> 
     if not isinstance(response, LoggingAsyncTranscriptionStream):
         return response
     attempt.take_outcome()
-    response._iterator = _areported(attempt, response._iterator, lambda _last: None)  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]  # the stream's own iterator, wrapped; rebind-ok: wraps the iterator with terminal reporting
+    response._iterator = _areported(attempt, response._iterator, reply_tokens)  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]  # the stream's own iterator, wrapped; rebind-ok: wraps the iterator with terminal reporting
     return response
 
 
